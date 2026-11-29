@@ -152,7 +152,8 @@ Supermini-Reader/
 |   └── case for Supermini-Reader.stl
 ├── Code/
 │   ├── scr/
-|   |    └── main.cpp   <- исходный код 
+|   |    └── main.cpp   <- исходный код
+|   |    └── image.h
 │   ├── no_ota.cs
 │   └── platform.ini
 |
