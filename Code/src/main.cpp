@@ -15,6 +15,69 @@
 #include <esp_sleep.h>
 #include <math.h>
 
+// ---- Иконки ИИ 48x48 из image.h (формат Adafruit, как у image2cpp). Если имена массивов у вас другие - поправьте пять строк ниже
+#if __has_include("image.h")
+#include "image.h"
+#define ICON_DEEPSEEK deepseek
+#define ICON_GPT chat_gpt
+#define ICON_GEMINI gemini
+#define ICON_CLAUDE claude
+#define ICON_QWEN qwen
+#else
+#define ICON_DEEPSEEK nullptr
+#define ICON_GPT nullptr
+#define ICON_GEMINI nullptr
+#define ICON_CLAUDE nullptr
+#define ICON_QWEN nullptr
+#endif
+
+// ---- Каталог текстовых моделей ProxyAPI (id в формате вендор/модель, как на proxyapi.ru/models).
+// ПЕРВАЯ модель в списке каждого ИИ - рекомендуемая, остальные дальше по убыванию "умности".
+// Строки можно свободно вставлять, удалять и переставлять (до 12 моделей на ИИ), ничего считать не нужно.
+namespace cat {
+constexpr int MAXM = 12;
+struct M { const char *id, *name; };
+struct P { const char *name; const uint8_t *icon; M m[MAXM]; };
+static const P PROV[] = {
+  {"DeepSeek", ICON_DEEPSEEK, {
+    {"deepseek/deepseek-v4.1-flash-1017", "V4.1 Flash 1017"},
+    {"deepseek/deepseek-v4-pro-0813", "V4 Pro 0813"}, {"deepseek/deepseek-v4-pro", "V4 Pro"},
+    {"deepseek/deepseek-v4.1-flash", "V4.1 Flash"}, {"deepseek/deepseek-v4-flash-0731", "V4 Flash 0731"},
+    {"deepseek/deepseek-v3.2", "V3.2"}}},
+  {"ChatGPT", ICON_GPT, {
+    {"openai/gpt-6-luna", "GPT-6 Luna"},
+    {"openai/gpt-6.2-astra", "GPT-6.2 Astra"}, {"openai/gpt-6.1-terra", "GPT-6.1 Terra"},
+    {"openai/gpt-5.5", "GPT-5.5"}, {"openai/gpt-6.2-sol", "GPT-6.2 Sol"},
+    {"openai/gpt-5.4-mini", "GPT-5.4 mini"}, {"openai/gpt-5-mini", "GPT-5 mini"},
+    {"openai/gpt-4o-mini", "GPT-4o mini"}}},
+  {"Gemini", ICON_GEMINI, {
+    {"google/gemini-3.5-flash-lite", "3.5 Flash-Lite"},
+    {"google/gemini-4-carbon", "4 Carbon"}, {"google/gemini-4-hydrogen", "4 Hydrogen"},
+    {"google/gemini-3.8-flash", "3.8 Flash"}, {"google/gemini-3.7-flash", "3.7 Flash"},
+    {"google/gemini-4-neon", "4 Neon"}}},
+  {"Claude", ICON_CLAUDE, {
+    {"anthropic/claude-haiku-5-5", "Haiku 5.5"},
+    {"anthropic/claude-fable-5-2", "Fable 5.2"}, {"anthropic/claude-opus-5-5", "Opus 5.5"},
+    {"anthropic/claude-sonnet-5-5", "Sonnet 5.5"}, {"anthropic/claude-sonnet-4-6", "Sonnet 4.6"},
+    {"anthropic/claude-haiku-4-5", "Haiku 4.5"}}},
+  {"Qwen", ICON_QWEN, {
+    {"qwen/qwen3.8-flash", "3.8 Flash"},
+    {"qwen/qwen4-max", "4 Max"}, {"qwen/qwen3.8-max-prime", "3.8 Max Prime"},
+    {"qwen/qwen3.8-max", "3.8 Max"}, {"qwen/qwen3.7-max", "3.7 Max"},
+    {"qwen/qwen3.7-plus", "3.7 Plus"}, {"qwen/qwen3.6-plus", "3.6 Plus"}}},
+};  
+constexpr int NP = sizeof PROV / sizeof PROV[0];
+inline int cnt(const P &p) { int n = 0; while (n < MAXM && p.m[n].id) n++; return n; }  // сколько моделей записано
+inline const M &at(const P &p, int k) { return p.m[k]; }
+inline const M *find(const char *id, int *prov = nullptr) {
+  for (int i = 0; i < NP; i++) for (int k = 0; k < MAXM && PROV[i].m[k].id; k++)
+    if (!strcmp(PROV[i].m[k].id, id)) { if (prov) *prov = i; return &PROV[i].m[k]; }
+  return nullptr;
+}
+inline int provOf(const char *id) { int p = -1; find(id, &p); return p; }
+}  // namespace cat
+
+
 namespace cfg {
 constexpr uint8_t PIN_SDA = 11, PIN_SCL = 13, PIN_UP = 5, PIN_DOWN = 7, PIN_OK = 6, PIN_RGB = 48;  // PIN_RGB - встроенный WS2812 на ESP32-S3 SuperMini
 constexpr uint8_t PIN_BAT = 2;         // делитель аккумулятора (ADC1)
@@ -24,6 +87,8 @@ constexpr float BAT_MIN_OK = 3.0f, BAT_MAX_OK = 4.4f;  // замеры вне д
 constexpr uint32_t BAT_FIRST_MS = 2000, BAT_STEP_MS = 5000;  // первый замер через 2 с, дальше каждые 5 с
 constexpr int MODEL_MAX = 12, MODEL_LEN = 40;          // список моделей ИИ
 constexpr const char *MODELS_PATH = "/_models.txt";
+constexpr int PRESET_MAX = 12, PRESET_LEN = 64;        // заготовки запросов для ИИ
+constexpr const char *PRESETS_PATH = "/_presets.txt";
 constexpr const char *BAT_PATH = "/_batt.txt";         // последнее показанное напряжение
 constexpr int SCREEN_ROWS = 8;         // строк текста на экране
 constexpr int CHARS_PER_LINE = 21;     // символов в строке
@@ -132,7 +197,10 @@ template <class Fn> void scanDir(const char *dir, Fn fn) {
   while (f) {
     const char *p = f.path();
     if (!p || !*p) { snprintf(tmp, sizeof tmp, "%s%s", dir, f.name()); p = tmp; }
-    if (!strstr(p, cfg::SETTINGS_PATH + 1) && !strstr(p, "_up.tmp") && !strstr(p, "_ai.txt") && !strstr(p, "_batt.txt") && !strstr(p, "_models.txt")) fn(p, f);
+    static const char *const HIDDEN[] = {cfg::SETTINGS_PATH, "/_cfg.tmp", "/_up.tmp", cfg::AI_PATH, cfg::BAT_PATH, cfg::MODELS_PATH, cfg::PRESETS_PATH};
+    bool hide = false;
+    for (const char *h : HIDDEN) if (!strcmp(p, h) || !strcmp(p, h + 1)) { hide = true; break; }  // только точное совпадение пути
+    if (!hide) fn(p, f);
     f = root.openNextFile();
   }
 }
@@ -221,6 +289,9 @@ class Settings {
   char staSsid[33] = "", staPass[65] = "", apiKey[128] = "", model[40] = "openai/gpt-4o-mini";  // ИИ: сеть для запросов и ключ ProxyAPI
   bool aiReady() const { return staSsid[0] && apiKey[0]; }
   bool batShow = true;  // индикатор заряда в списке файлов
+  bool resume = true;   // после включения открыть тот же файл на той же странице
+  bool lastOpen = false;  // на момент последнего сохранения файл был открыт в читалке
+  uint32_t lastPos = 0;   // смещение начала страницы открытого файла
   bool calOn = false;   // калибровка напряжения аккумулятора включена
   float calDev[3] = {0, 0, 0}, calTrue[3] = {0, 0, 0};  // три точки: исходное показание устройства -> мультиметр (по возрастанию)
 
@@ -273,6 +344,30 @@ class Settings {
     while (f.available() && nModels < cfg::MODEL_MAX) { fsx::readLine(f, t, sizeof t); str::trim(t); addModel(t); }
     f.close();
   }
+  char presets[cfg::PRESET_MAX][cfg::PRESET_LEN];  // заготовки запросов для ИИ
+  int nPresets = 0;
+  bool addPreset(const char *p) {
+    const size_t n = strlen(p);
+    if (!n || n >= (size_t)cfg::PRESET_LEN || nPresets >= cfg::PRESET_MAX) return false;
+    for (int i = 0; i < nPresets; i++) if (!strcmp(presets[i], p)) return true;
+    strlcpy(presets[nPresets++], p, cfg::PRESET_LEN);
+    return true;
+  }
+  void loadPresets() {
+    if (!LittleFS.exists(cfg::PRESETS_PATH)) return;  // файла нет - остаются заготовки по умолчанию
+    File f = LittleFS.open(cfg::PRESETS_PATH, "r");
+    if (!f) return;
+    nPresets = 0;
+    char t[cfg::PRESET_LEN + 8];
+    while (f.available() && nPresets < cfg::PRESET_MAX) { fsx::readLine(f, t, sizeof t); str::trim(t); addPreset(t); }
+    f.close();
+  }
+  void savePresets() const {
+    File f = LittleFS.open(cfg::PRESETS_PATH, "w");
+    if (!f) return;
+    for (int i = 0; i < nPresets; i++) f.println(presets[i]);
+    f.close();
+  }
   void saveModels() const {
     File f = LittleFS.open(cfg::MODELS_PATH, "w");
     if (!f) return;
@@ -285,6 +380,8 @@ class Settings {
     strcpy(pass, "12345678");
     lastFile[0] = 0;
     addModel("openai/gpt-4o-mini"); addModel("deepseek/deepseek-v4.1-flash-1017");
+    addPreset("Объясни кратко"); addPreset("Переведи на английский"); addPreset("Реши по шагам");
+    addPreset("Дай пример"); addPreset("Исправь ошибки"); addPreset("Сократи");
   }
   uint32_t sleepTimeoutMs() const { return ((uint32_t)sleepMin * 60 + (uint32_t)sleepSec) * 1000UL; }
 
@@ -295,12 +392,14 @@ class Settings {
 
   void load() {
     loadModels();
+    loadPresets();
+    if (!LittleFS.exists(cfg::SETTINGS_PATH) && LittleFS.exists("/_cfg.tmp")) LittleFS.rename("/_cfg.tmp", cfg::SETTINGS_PATH);  // питание пропало между удалением и переименованием
     if (!LittleFS.exists(cfg::SETTINGS_PATH)) return;
     File f = LittleFS.open(cfg::SETTINGS_PATH, "r");
     if (!f) return;
-    char l[20][cfg::PATH_LEN];
+    static char l[23][cfg::PATH_LEN];  // static: не занимать ~3 КБ стека
     int got = 0;
-    while (got < 20 && f.available()) {
+    while (got < 23 && f.available()) {
       fsx::readLine(f, l[got], cfg::PATH_LEN);
       str::trim(l[got]);
       got++;
@@ -326,10 +425,13 @@ class Settings {
     if (got > 17 && l[17][0]) strlcpy(model, l[17], sizeof model);
     if (got > 18 && l[18][0]) batShow = atoi(l[18]) == 1;
     if (got > 19) { float d[3], t[3]; if (sscanf(l[19], "%f %f %f %f %f %f", &d[0], &d[1], &d[2], &t[0], &t[1], &t[2]) == 6) setCal(d, t); }
-    addModel(model);  // активная модель всегда в списке
+    if (got > 20 && l[20][0]) resume = atoi(l[20]) == 1;
+    if (got > 21 && l[21][0]) lastOpen = atoi(l[21]) == 1;
+    if (got > 22 && l[22][0]) lastPos = (uint32_t)strtoul(l[22], nullptr, 10);
+    if (!cat::find(model)) addModel(model);  // своя модель - в личный список (модели каталога туда не попадают)
   }
   void save() const {
-    File f = LittleFS.open(cfg::SETTINGS_PATH, "w");
+    File f = LittleFS.open("/_cfg.tmp", "w");  // пишем во временный файл: обрыв питания не испортит настройки
     if (!f) return;
     f.println((int)brightness);
     f.println(lastFile);
@@ -352,8 +454,15 @@ class Settings {
     f.println(batShow ? 1 : 0);
     if (calOn) f.printf("%.3f %.3f %.3f %.3f %.3f %.3f\n", calDev[0], calDev[1], calDev[2], calTrue[0], calTrue[1], calTrue[2]);
     else f.println("-");
+    f.println(resume ? 1 : 0);
+    f.println(lastOpen ? 1 : 0);
+    f.println((unsigned long)lastPos);
+    const bool wrote = f.getWriteError() == 0;
     f.close();
+    if (wrote) { LittleFS.remove(cfg::SETTINGS_PATH); LittleFS.rename("/_cfg.tmp", cfg::SETTINGS_PATH); }
+    else LittleFS.remove("/_cfg.tmp");
     saveModels();
+    savePresets();
   }
 
  private:
@@ -683,6 +792,7 @@ class Reader {
     if (n < cfg::IMG_BYTES) memset(img + n, 0, cfg::IMG_BYTES - n);
     imgOk = true;
   }
+  uint32_t pagePos() const { return pageOff[page]; }
   bool next() {
     if (!hasNext || page + 1 >= cfg::MAX_PAGES) return false;
     pageOff[++page] = nextOff;
@@ -1063,7 +1173,9 @@ class WebUI {
     on("/delete", HTTP_POST, &WebUI::doDelete);
     on("/save_wifi", HTTP_POST, &WebUI::doSaveWifi);
     on("/save_ai", HTTP_POST, &WebUI::doSaveAi);
+    on("/save_presets", HTTP_POST, &WebUI::doSavePresets);
     on("/save_lefty", HTTP_POST, &WebUI::doSaveLefty);
+    on("/save_resume", HTTP_POST, &WebUI::doSaveResume);
     on("/save_sleep", HTTP_POST, &WebUI::doSaveSleep);
     on("/save_batcal", HTTP_POST, &WebUI::doSaveBatCal);
     on("/reset_batcal", HTTP_POST, &WebUI::doResetBatCal);
@@ -1741,9 +1853,20 @@ try{var rs=await fetch('/upload_hv',{method:'POST',body:d});location.href=rs.url
     o.raw(settings.aiReady() ? "Готово: в калькуляторе введите 3333." : "Не готово: нужны имя сети и API-ключ.");
     o.raw("</p></form></div>");
 
+    o.raw("<div class='card'><h3>Заготовки запросов для ИИ</h3><form method='POST' action='/save_presets'>"
+          "<p class='hint'>Быстрые фразы для чата ИИ: на клавиатуре клавиша со звездой. По одной в строке, до 12.</p>"
+          "<textarea name='presets' rows='7' maxlength='800' style='width:100%;box-sizing:border-box;font:inherit'>");
+    for (int i = 0; i < settings.nPresets; i++) { o.esc(settings.presets[i]); o.raw("\n"); }
+    o.raw("</textarea><button type='submit'>Сохранить</button></form></div>");
+
     o.raw("<div class='card'><h3>Режим левши</h3><form method='POST' action='/save_lefty'>"
           "<label class='toggle-label'><span>Поворот экрана на 180&deg;</span><input type='checkbox' name='lefty' value='1'");
     if (settings.leftHanded) o.raw(" checked");
+    o.raw("></label><br><button type='submit'>Применить</button></form></div>");
+
+    o.raw("<div class='card'><h3>Продолжить чтение</h3><form method='POST' action='/save_resume'>"
+          "<label class='toggle-label'><span>После включения открыть тот же файл на той же странице</span><input type='checkbox' name='resume' value='1'");
+    if (settings.resume) o.raw(" checked");
     o.raw("></label><br><button type='submit'>Применить</button></form></div>");
 
     o.raw("<div class='card'><h3>Калибровка заряда</h3><form method='POST' action='/save_batcal'>"
@@ -1824,7 +1947,7 @@ try{var rs=await fetch('/upload_hv',{method:'POST',body:d});location.href=rs.url
         st = e + 1;
       }
     }
-    settings.addModel(settings.model);
+    if (!cat::find(settings.model)) settings.addModel(settings.model);
     settings.touch(millis());
     redirectSettings("saved");
   }
@@ -1832,6 +1955,11 @@ try{var rs=await fetch('/upload_hv',{method:'POST',body:d});location.href=rs.url
     settings.leftHanded = server.hasArg("lefty");
     settings.touch(millis());
     hooks.displayChanged();
+    redirectSettings("saved");
+  }
+  void doSaveResume() {
+    settings.resume = server.hasArg("resume");
+    settings.touch(millis());
     redirectSettings("saved");
   }
   void doSaveBatCal() {
@@ -1847,6 +1975,20 @@ try{var rs=await fetch('/upload_hv',{method:'POST',body:d});location.href=rs.url
   }
   void doResetBatCal() {
     settings.clearCal();
+    settings.touch(millis());
+    redirectSettings("saved");
+  }
+  void doSavePresets() {  // заготовки заменяются целиком (пустое поле - список очищается)
+    String pl = server.arg("presets");
+    settings.nPresets = 0;
+    for (int st = 0; st <= (int)pl.length() && settings.nPresets < cfg::PRESET_MAX;) {
+      int e = pl.indexOf('\n', st);
+      if (e < 0) e = pl.length();
+      String line = pl.substring(st, e);
+      line.trim();
+      if (line.length()) settings.addPreset(line.c_str());
+      st = e + 1;
+    }
     settings.touch(millis());
     redirectSettings("saved");
   }
@@ -2489,18 +2631,26 @@ const uint8_t I_ENTER[5] = {0x02, 0x02, 0x22, 0x7E, 0x20};
 
 class AiKeyboard {
  public:
-  enum Res { NONE, REDRAW, SEND };
+  enum Res { NONE, REDRAW, SEND, PRESET };
   // чат ИИ: русская раскладка, авто-заглавные, пустой текст не отправляется
-  void open() { limit = cfg::AI_Q_BYTES; allowEmpty = false; autoCap = true; hint = ""; mode = 0; row = 0; inKey = false; memset(mem, 0, sizeof mem); build(); }
+  void open() { limit = cfg::AI_Q_BYTES; allowEmpty = false; autoCap = true; presets = true; hint = ""; mode = 0; row = 0; inKey = false; memset(mem, 0, sizeof mem); build(); }
   // ввод для настроек (имя сети, пароль, модель): латиница, без авто-заглавных, готовый текст можно править
   void edit(const char *init, int lim, const char *h) {
-    limit = lim; allowEmpty = true; autoCap = false; hint = h;
+    limit = lim; allowEmpty = true; autoCap = false; presets = false; hint = h;
     mode = 1; row = 0; inKey = false; memset(mem, 0, sizeof mem);
     strlcpy(text, init, sizeof text);
     shift = false; cap = false;
     build();
   }
   void clear() { text[0] = 0; shift = true; cap = false; }
+  // заготовка запроса: ставится в начало ("Переведи на английский: ..."), уже набранный текст остаётся после неё
+  void insertPrefix(const char *p) {
+    char t[cfg::AI_Q_BYTES + 1];
+    snprintf(t, sizeof t, "%s: %s", p, text);
+    if (strlen(t) > (size_t)limit) return;
+    strlcpy(text, t, sizeof text);
+    shift = false; cap = false;
+  }
   const char *query() const { return text; }
   bool tick(uint32_t now) {  // мигание курсора
     bool b = (now / 500) & 1;
@@ -2551,13 +2701,13 @@ class AiKeyboard {
   }
 
  private:
-  enum { K_CH, K_MODE, K_SHIFT, K_SPACE, K_BKSP, K_ENTER };
+  enum { K_CH, K_MODE, K_SHIFT, K_SPACE, K_BKSP, K_ENTER, K_PRESET };
   struct K { uint8_t act; const char *s; uint8_t x, w; };
   K keys[4][12];
   uint8_t n[4] = {0, 0, 0, 0}, mem[4] = {0, 0, 0, 0};
   char text[cfg::AI_Q_BYTES + 1] = {0};
   int mode = 0, row = 0, col = 0;
-  bool inKey = false, shift = true, cap = false, blink = false, allowEmpty = false, autoCap = true;
+  bool inKey = false, shift = true, cap = false, blink = false, allowEmpty = false, autoCap = true, presets = true;
   int limit = cfg::AI_Q_BYTES;
   const char *hint = "";
 
@@ -2580,9 +2730,10 @@ class AiKeyboard {
     }
     struct C { uint8_t act; const char *s; uint8_t w; };
     static const C L[] = {{K_MODE, "", 21}, {K_SHIFT, "", 11}, {K_SPACE, "", 22}, {K_CH, ".", 9}, {K_CH, ",", 9}, {K_CH, "?", 9}, {K_BKSP, "", 15}, {K_ENTER, "", 17}};
+    static const C LP[] = {{K_MODE, "", 21}, {K_SHIFT, "", 11}, {K_SPACE, "", 13}, {K_CH, ".", 9}, {K_CH, ",", 9}, {K_CH, "?", 9}, {K_PRESET, "", 9}, {K_BKSP, "", 15}, {K_ENTER, "", 17}};  // в чате есть клавиша заготовок
     static const C S[] = {{K_MODE, "", 21}, {K_SPACE, "", 68}, {K_BKSP, "", 30}};  // в символах кнопки "ввод" нет
-    const C *c = mode == 2 ? S : L;
-    n[3] = mode == 2 ? 3 : 8;
+    const C *c = mode == 2 ? S : presets ? LP : L;
+    n[3] = mode == 2 ? 3 : presets ? 9 : 8;
     int x = 4;
     for (int i = 0; i < n[3]; i++) { keys[3][i] = {c[i].act, c[i].s, (uint8_t)x, c[i].w}; x += c[i].w + 1; }
   }
@@ -2610,6 +2761,7 @@ class AiKeyboard {
         if (!text[0]) { shift = autoCap; cap = false; }
         break;
       }
+      case K_PRESET: return PRESET;
       case K_ENTER:
         if (allowEmpty) return SEND;
         for (const char *p = text; *p; p++) if (*p != ' ') return SEND;
@@ -2623,6 +2775,7 @@ class AiKeyboard {
       o.rect(x + 1, ry, x + w - 2, ry + 7, OLED_FILL);
       o.rect(x, ry + 1, x + w - 1, ry + 6, OLED_FILL);
     } else if (k.act == K_SHIFT && shift) o.rect(x + 1, ry + 7, x + w - 2, ry + 7, OLED_FILL);  // регистр включён - подчёркивание
+    static const uint8_t STAR[5] = {0x08, 0x1C, 0x7F, 0x3E, 0x22};
     const uint8_t *ic = nullptr;
     char t[4];
     const char *s = nullptr;
@@ -2632,6 +2785,7 @@ class AiKeyboard {
       case K_SHIFT: ic = akb::I_SHIFT; break;
       case K_BKSP: ic = akb::I_BKSP; break;
       case K_ENTER: ic = akb::I_ENTER; break;
+      case K_PRESET: ic = STAR; break;
       case K_SPACE:
         o.rect(x + 4, ry + 5, x + w - 5, ry + 5, col2);
         o.dot(x + 4, ry + 4, col2); o.dot(x + w - 5, ry + 4, col2);
@@ -2711,15 +2865,15 @@ class VideoPlayer {
 
 class Hub {
  public:
-  enum Item { FLAPPY, TETRIS, MARIO, AI, AIMEM, MODEL, FLIP, RGB, RGBPIN, BATSHOW, VOLT, WIFI, DELETE, COUNT };
-  struct Info { bool flip, rgb, pin, bat, aiOk; int bF, bT, bM; };
+  enum Item { FLAPPY, TETRIS, MARIO, AI, AIMEM, MODEL, NETTEST, FLIP, RGB, RGBPIN, BATSHOW, RESUME, VOLT, WIFI, DELETE, COUNT };
+  struct Info { bool flip, rgb, pin, bat, aiOk; int bF, bT, bM; bool resume; };
   void open() { sel = 0; off = 0; osec = -1; }
   void move(int d) { sel = (sel + d + COUNT) % COUNT; }
   int selected() const { return sel; }
   void draw(Oled &o, const Info &in) const {
     static const char *const TAB[3] = {"ИГРЫ", "НЕЙРО", "ОПЦИИ"};
-    static const uint8_t TX[3] = {0, 35, 76}, TW[3] = {34, 40, 52}, FIRST[3] = {FLAPPY, AI, FLIP}, CNT[3] = {3, 3, 7};
-    static const char *const LBL[COUNT] = {"Flappy Bird", "Tetris", "Super Mario", "Чат без памяти", "Чат с памятью", "Модель ИИ", "Поворот 180", "RGB подсветка", "Закреплять RGB", "Показ заряда", "Напряжение", "Настройки Wi-Fi", "Удалить файлы"};
+    static const uint8_t TX[3] = {0, 35, 76}, TW[3] = {34, 40, 52}, FIRST[3] = {FLAPPY, AI, FLIP}, CNT[3] = {3, 4, 8};
+    static const char *const LBL[COUNT] = {"Flappy Bird", "Tetris", "Super Mario", "Чат без памяти", "Чат с памятью", "Модель ИИ", "Проверка связи", "Поворот 180", "RGB подсветка", "Закреплять RGB", "Показ заряда", "Сохр. стр.", "Напряжение", "Настройки Wi-Fi", "Удалить файлы"};
     static const uint8_t IC[COUNT][7] = {
       {0x1C, 0x3E, 0x7A, 0x7F, 0x3E, 0x1C, 0x00},  // птица
       {0x60, 0x60, 0x7E, 0x1E, 0x1E, 0x06, 0x06},  // фигуры
@@ -2727,14 +2881,16 @@ class Hub {
       {0x7F, 0x41, 0x55, 0x41, 0x7F, 0x30, 0x20},  // облачко чата
       {0x7F, 0x41, 0x5D, 0x41, 0x7F, 0x30, 0x20},  // облачко с памятью
       {0x5F, 0x00, 0x5F, 0x00, 0x5F, 0x00, 0x00},  // список моделей
+      {0x3E, 0x41, 0x1C, 0x22, 0x08, 0x08, 0x00},  // проверка связи
       {0x08, 0x1C, 0x3E, 0x00, 0x3E, 0x1C, 0x08},  // перевернуть
       {0x08, 0x2A, 0x1C, 0x77, 0x1C, 0x2A, 0x08},  // свет
       {0x1C, 0x22, 0x22, 0x7F, 0x77, 0x77, 0x7F},  // замок
       {0x1C, 0x3E, 0x22, 0x22, 0x3E, 0x3E, 0x3E},  // батарейка
+      {0x7C, 0x42, 0x5A, 0x42, 0x5A, 0x42, 0x7C},  // книга
       {0x0E, 0x1C, 0x38, 0x3E, 0x0E, 0x18, 0x20},  // молния
       {0x3E, 0x41, 0x1C, 0x22, 0x08, 0x08, 0x00},  // Wi-Fi
       {0x1C, 0x7F, 0x22, 0x2A, 0x2A, 0x22, 0x3E}}; // корзина
-    const int sec = sel <= MARIO ? 0 : sel <= MODEL ? 1 : 2, VIS = 6;
+    const int sec = sel <= MARIO ? 0 : sel <= NETTEST ? 1 : 2, VIS = 6;
     const int k = sel - FIRST[sec];
     if (sec != osec) { osec = sec; off = 0; }  // в разделе больше 6 пунктов - список прокручивается
     if (k < off) off = k; else if (k >= off + VIS) off = k - VIS + 1;
@@ -2761,8 +2917,8 @@ class Hub {
         o.print(b);
       }
       o.invertText(false);
-      if (it >= FLIP && it <= BATSHOW) {  // переключатель
-        bool on = it == FLIP ? in.flip : it == RGB ? in.rgb : it == RGBPIN ? in.pin : in.bat;
+      if (it >= FLIP && it <= RESUME) {  // переключатель
+        bool on = it == FLIP ? in.flip : it == RGB ? in.rgb : it == RGBPIN ? in.pin : it == BATSHOW ? in.bat : in.resume;
         int x0 = 111, ky = y + 2;
         o.rect(x0 + 1, y, x0 + 11, y, col); o.rect(x0 + 1, y + 6, x0 + 11, y + 6, col);
         o.rect(x0, y + 1, x0, y + 5, col); o.rect(x0 + 12, y + 1, x0 + 12, y + 5, col);
@@ -2799,6 +2955,7 @@ class App : public WebHooks {
     settings.load();
     rgbOn = settings.rgbBoot;
     files.openAt(settings.lastFile);
+    restoreView();
     oled.setContrast(settings.brightness);
     applyOrientation();
     analogSetPinAttenuation(cfg::PIN_BAT, ADC_11db);
@@ -2842,6 +2999,11 @@ class App : public WebHooks {
       if (mario.best > settings.marBest) { settings.marBest = mario.best; settings.touch(now); }
     }
     if (state == ST_VIDEO) { lastActivity = now; if (video.tick(now)) draw(); }  // видео .hv
+    if (state == ST_MODEL && modelSel < settings.nModels && u8::length(settings.models[modelSel]) > 18 && now - modelScrollAt > cfg::SCROLL_MS) { modelScrollAt = now; modelScroll++; draw(); }  // бегущая строка модели
+    if (state == ST_AIMOD && u8::length(cat::at(cat::PROV[provSel], aiModSel).name) > 11 && now - modelScrollAt > cfg::SCROLL_MS) { modelScrollAt = now; modelScroll++; draw(); }  // бегущая строка в каталоге
+    if (state == ST_MSRC) { char v[48]; curLabel(v, sizeof v); if (u8::length(v) > 21 && now - modelScrollAt > cfg::SCROLL_MS) { modelScrollAt = now; modelScroll++; draw(); } }  // бегущая строка в подвале меню модели
+    if (state == ST_PRESET && settings.nPresets && u8::length(settings.presets[presetSel]) > 20 && now - modelScrollAt > cfg::SCROLL_MS) { modelScrollAt = now; modelScroll++; draw(); }  // бегущая строка заготовки
+    if (state == ST_WSCAN && scanSel < nNets && u8::length(nets[scanSel].ssid) > 17 && now - modelScrollAt > cfg::SCROLL_MS) { modelScrollAt = now; modelScroll++; draw(); }  // бегущая строка имени сети
     if (state == ST_AIKB && kb.tick(now)) draw();  // мигающий курсор
     if (state == ST_PROMPT) {
       lastActivity = now;  // во время суфлёра не засыпаем
@@ -2861,7 +3023,7 @@ class App : public WebHooks {
   void sleepChanged() override { lastActivity = millis(); }
 
  private:
-  enum State { ST_LIST, ST_VIEW, ST_WIFI, ST_CALC, ST_MARK, ST_CONFIRM, ST_FLAPPY, ST_TETRIS, ST_PROMPT, ST_MARIO, ST_AIKB, ST_HUB, ST_BATT, ST_WSET, ST_MODEL, ST_VIDEO };
+  enum State { ST_LIST, ST_VIEW, ST_WIFI, ST_CALC, ST_MARK, ST_CONFIRM, ST_FLAPPY, ST_TETRIS, ST_PROMPT, ST_MARIO, ST_AIKB, ST_HUB, ST_BATT, ST_WSET, ST_MODEL, ST_VIDEO, ST_MSRC, ST_AIPROV, ST_AIMOD, ST_PRESET, ST_WSCAN, ST_WCHOICE };
 
   Oled oled;
   Settings settings;
@@ -2879,7 +3041,13 @@ class App : public WebHooks {
   bool aiMem = false;  // чат с памятью истории
   enum KbTarget { KT_CHAT, KT_AP_SSID, KT_AP_PASS, KT_STA_SSID, KT_STA_PASS, KT_MODEL_NEW };
   KbTarget kbTarget = KT_CHAT;  // что вводим общей клавиатурой
-  int wsetSel = 0, modelSel = 0, modelOff = 0;
+  int wsetSel = 0, modelSel = 0, modelOff = 0, modelScroll = 0;
+  uint32_t modelScrollAt = 0;
+  int srcSel = 0, provSel = 0, aiModSel = 0, aiModOff = 0, presetSel = 0, presetOff = 0;
+  struct Net { char ssid[33]; int8_t rssi; bool open; };  // найденные сети для выбора
+  Net nets[16];
+  int nNets = 0, scanSel = 0, scanOff = 0, wchSel = 0;
+  bool kbBackSrc = false;  // ввод своей модели начат из выбора источника
   const char *uiMsg = nullptr;  // короткое сообщение в нижней строке экранов Wi-Fi и модели
   struct Turn { String q, a; };
   Turn aiHist[cfg::AI_HIST_N];
@@ -2926,13 +3094,19 @@ class App : public WebHooks {
       case ST_VIDEO: video.draw(oled); break;
       case ST_WSET: drawWset(); break;
       case ST_MODEL: drawModel(); break;
+      case ST_MSRC: drawMsrc(); break;
+      case ST_PRESET: drawPreset(); break;
+      case ST_WSCAN: drawWscan(); break;
+      case ST_WCHOICE: drawWchoice(); break;
+      case ST_AIPROV: drawAiProv(); break;
+      case ST_AIMOD: drawAiMod(); break;
       case ST_BATT: drawBattScreen(); break;
       case ST_CONFIRM: drawConfirm(); break;
       case ST_FLAPPY: flappy.draw(oled); break;
       case ST_TETRIS: tetris.draw(oled); break;
       case ST_MARIO: mario.draw(oled); break;
       case ST_AIKB: kb.draw(oled); break;
-      case ST_HUB: hub.draw(oled, Hub::Info{settings.leftHanded, rgbOn, settings.rgbBoot, settings.batShow, settings.aiReady(), settings.best, settings.tetBest, settings.marBest}); break;
+      case ST_HUB: hub.draw(oled, Hub::Info{settings.leftHanded, rgbOn, settings.rgbBoot, settings.batShow, settings.aiReady(), settings.best, settings.tetBest, settings.marBest, settings.resume}); break;
       case ST_VIEW: case ST_PROMPT: reader.draw(oled); break;
       case ST_WIFI: drawWifiInfo(); break;
       case ST_CALC: calc.draw(oled); break;
@@ -3082,7 +3256,12 @@ class App : public WebHooks {
       char b[32], v[24];
 
       if (i < settings.nModels) {
-        u8::copy(v, sizeof v, settings.models[i], 0, 18);
+        const char *m = settings.models[i];
+        if (i == modelSel && u8::length(m) > 18) {  // бегущая строка у выбранной модели
+          char lp[cfg::MODEL_LEN * 2 + 8];
+          snprintf(lp, sizeof lp, "%s    %s", m, m);
+          u8::copy(v, sizeof v, lp, modelScroll % (u8::length(m) + 4), 18);
+        } else u8::copy(v, sizeof v, m, 0, 18);
         snprintf(b, sizeof b, "%c %s",
           !strcmp(settings.models[i], settings.model) ? '*' : ' ', v);
       } else {
@@ -3105,9 +3284,219 @@ class App : public WebHooks {
                 127, 8 + 48 * (modelOff + 6) / cnt - 1, OLED_FILL);
   }
 
+  // ---- выбор модели: источник -> ИИ (значок) -> модель
+  // "ИИ модель" для подвала меню выбора
+  void curLabel(char *out, size_t cap) const {
+    int p = -1;
+    const cat::M *cm = cat::find(settings.model, &p);
+    if (cm) snprintf(out, cap, "%s %s", cat::PROV[p].name, cm->name); else strlcpy(out, settings.model, cap);
+  }
+
+  void drawMsrc() {
+    static const char *const L[3] = {"Готовые ИИ", "Мой список", "Своя модель"};
+    static const uint8_t IC[3][7] = {
+      {0x08, 0x08, 0x1C, 0x7F, 0x1C, 0x08, 0x08},  // искра
+      {0x5F, 0x00, 0x5F, 0x00, 0x5F, 0x00, 0x00},  // список
+      {0x00, 0x08, 0x08, 0x3E, 0x08, 0x08, 0x00}}; // плюс
+    oled.rect(1, 0, 126, 7, OLED_FILL); oled.rect(0, 1, 127, 7, OLED_FILL);  // плашка-заголовок
+    oled.invertText(true);
+    oled.setCursor(37, 0); oled.print("МОДЕЛЬ ИИ");
+    oled.invertText(false);
+    for (int i = 0; i < 3; i++) {
+      const int page = 2 + i, y = page * 8, col = i == srcSel ? OLED_CLEAR : OLED_FILL;
+      if (i == srcSel) { oled.rect(1, y, 126, y + 7, OLED_FILL); oled.rect(0, y + 1, 127, y + 6, OLED_FILL); oled.invertText(true); }
+      for (int r = 0; r < 7; r++) for (int c = 0; c < 7; c++) if (IC[i][r] & (0x40 >> c)) oled.dot(4 + c, y + r, col);
+      oled.setCursor(16, page); oled.print(L[i]);
+      if (i < 2) {  // сколько вариантов внутри
+        char n[8];
+        snprintf(n, sizeof n, "%d", i == 0 ? cat::NP : settings.nModels);
+        oled.setCursor(112 - 6 * (int)strlen(n), page); oled.print(n);
+      }
+      for (int d = 0; d < 4; d++) { oled.dot(118 + d, y + d, col); oled.dot(118 + d, y + 6 - d, col); }  // стрелка ">"
+      oled.invertText(false);
+    }
+    for (int x = 0; x < 128; x += 2) oled.dot(x, 44, OLED_FILL);  // пунктир-разделитель
+    char v[48], lp[112], t[24];
+    curLabel(v, sizeof v);
+    const int len = u8::length(v);
+    if (len > 21) { snprintf(lp, sizeof lp, "%s    %s", v, v); u8::copy(t, sizeof t, lp, modelScroll % (len + 4), 21); }  // бегущая строка
+    else strlcpy(t, v, sizeof t);
+    oled.setCursor(0, 6); oled.print("Сейчас:");
+    oled.setCursor(0, 7); oled.print(uiMsg ? uiMsg : t);
+  }
+
+  // значок в формате Adafruit: строками, старший бит слева, строка добивается до целых байт (48 px = 6 байт)
+  void drawIcon(int x0, int y0, const uint8_t *bm, int w, int h) {
+    const int bpr = (w + 7) / 8;
+    for (int y = 0; y < h; y++)
+      for (int x = 0; x < w; x++)
+        if (pgm_read_byte(bm + y * bpr + x / 8) & (0x80 >> (x & 7))) oled.dot(x0 + x, y0 + y, 1);
+  }
+
+  void aiIcon(int p) {  // значок 48x48 слева, подпись и точки-индикатор под ним
+    const cat::P &pr = cat::PROV[p];
+    if (pr.icon) drawIcon(2, 0, pr.icon, 48, 48);
+    else oled.rect(2, 0, 49, 47, OLED_STROKE);
+    oled.setCursor((52 - 6 * u8::length(pr.name)) / 2, 6); oled.print(pr.name);
+    for (int i = 0; i < cat::NP; i++) {
+      const int x = 8 + i * 8;
+      if (i == p) oled.rect(x, 58, x + 3, 61, OLED_FILL); else oled.rect(x + 1, 59, x + 2, 60, OLED_FILL);
+    }
+  }
+
+  void drawAiProv() {
+    aiIcon(provSel);
+    const cat::P &pr = cat::PROV[provSel];
+    char a[24];
+    int p = -1;
+    const cat::M *cm = cat::find(settings.model, &p);
+    const bool mine = p == provSel && cm;  // выбран именно этот ИИ: показываем выбранную модель, иначе рекомендуемую
+    const char *nm = mine ? cm->name : pr.m[0].name;
+    oled.setCursor(54, 1); oled.print(mine ? "Выбрано:" : "Рекоменд.:");
+    u8::copy(a, sizeof a, nm, 0, 12); oled.setCursor(54, 2); oled.print(a);
+    if (u8::length(nm) > 12) { u8::copy(a, sizeof a, nm, 12, 12); oled.setCursor(54, 3); oled.print(a); }
+    snprintf(a, sizeof a, "Моделей: %d", cat::cnt(pr)); oled.setCursor(54, 5); oled.print(a);  // всегда на одной высоте, как бы ни была длинна подпись модели
+    if (mine) { oled.setCursor(54, 7); oled.print("* ваш выбор"); }  // в самом низу
+  }
+
+  void drawAiMod() {
+    aiIcon(provSel);
+    const cat::P &pr = cat::PROV[provSel];
+    oled.rect(52, 0, 127, 7, OLED_FILL);
+    oled.invertText(true);
+    oled.setCursor(72, 0); oled.print("МОДЕЛИ");
+    oled.invertText(false);
+    for (int j = 0; j < 6 && aiModOff + j < cat::cnt(pr); j++) {
+      const int k = aiModOff + j, page = 1 + j;
+      const cat::M &m = cat::at(pr, k);
+      char v[24], b[28];
+      const char mark = !strcmp(m.id, settings.model) ? '*' : k == 0 ? '+' : ' ';
+      if (k == aiModSel && u8::length(m.name) > 11) {  // бегущая строка у выбранной
+        char lp[48];
+        snprintf(lp, sizeof lp, "%s    %s", m.name, m.name);
+        u8::copy(v, sizeof v, lp, modelScroll % (u8::length(m.name) + 4), 11);
+      } else u8::copy(v, sizeof v, m.name, 0, 11);
+      snprintf(b, sizeof b, "%c%s", mark, v);
+      if (k == aiModSel) { oled.rect(52, page * 8, 127, page * 8 + 7, OLED_FILL); oled.invertText(true); }
+      oled.setCursor(54, page); oled.print(b);
+      oled.invertText(false);
+    }
+    oled.setCursor(54, 7); oled.print(uiMsg ? uiMsg : "*акт +реком");
+  }
+
+  void aiModMove(int d) {
+    const int cnt = cat::cnt(cat::PROV[provSel]);
+    aiModSel = (aiModSel + d + cnt) % cnt;
+    if (aiModSel < aiModOff) aiModOff = aiModSel; else if (aiModSel >= aiModOff + 6) aiModOff = aiModSel - 5;
+    modelScroll = 0; modelScrollAt = millis();
+  }
+
+  // ---- поиск Wi-Fi сетей для настройки ИИ
+  void wifiScan() {
+    const bool apOn = web.active();
+    WiFi.mode(apOn ? WIFI_AP_STA : WIFI_STA);  // точка доступа настроек, если она работает, остаётся
+    nNets = 0;
+    const uint32_t t0 = millis();
+    int pass = 0;
+    while (millis() - t0 < 10000) {  // ~10 секунд: несколько проходов, результаты объединяются
+      drawStatus("Поиск сетей", "~10 секунд...", pass++);
+      if (apOn) web.service();
+      const int found = WiFi.scanNetworks(false, true);
+      for (int i = 0; i < found && nNets < 16; i++) {
+        const String name = WiFi.SSID(i);
+        if (!name.length() || name.length() > 32) continue;
+        const int8_t rssi = WiFi.RSSI(i);
+        const bool open = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+        int d = -1;
+        for (int k = 0; k < nNets; k++) if (!strcmp(nets[k].ssid, name.c_str())) { d = k; break; }
+        if (d >= 0) { if (rssi > nets[d].rssi) { nets[d].rssi = rssi; nets[d].open = open; } continue; }  // одна сеть на нескольких точках - берём сильнейшую
+        strlcpy(nets[nNets].ssid, name.c_str(), sizeof nets[nNets].ssid);
+        nets[nNets].rssi = rssi; nets[nNets].open = open; nNets++;
+      }
+      WiFi.scanDelete();
+    }
+    for (int i = 1; i < nNets; i++) for (int j = i; j > 0 && nets[j].rssi > nets[j - 1].rssi; j--) { Net t = nets[j]; nets[j] = nets[j - 1]; nets[j - 1] = t; }  // сильные сверху
+    if (apOn) WiFi.mode(WIFI_AP); else WiFi.mode(WIFI_OFF);
+  }
+
+  void drawWchoice() {
+    oled.setCursor(10, 1); oled.print("Сеть для ИИ");
+    static const char *const L[2] = {"Написать самому", "Сканировать"};
+    for (int i = 0; i < 2; i++) {
+      const int page = 3 + i, y = page * 8;
+      if (i == wchSel) { oled.rect(1, y, 126, y + 7, OLED_FILL); oled.rect(0, y + 1, 127, y + 6, OLED_FILL); oled.invertText(true); }
+      oled.setCursor(10, page); oled.print(L[i]);
+      oled.invertText(false);
+    }
+  }
+
+  void scanMove(int d) {
+    const int cnt = nNets + 1;
+    scanSel = (scanSel + d + cnt) % cnt;
+    if (scanSel < scanOff) scanOff = scanSel; else if (scanSel >= scanOff + 8) scanOff = scanSel - 7;
+    modelScroll = 0; modelScrollAt = millis();
+  }
+
+  void drawWscan() {
+    static const uint8_t LOCK[7] = {0x0E, 0x11, 0x11, 0x1F, 0x1F, 0x1F, 0x1F};  // замок 5x7
+    const int cnt = nNets + 1;
+    for (int j = 0; j < 8 && scanOff + j < cnt; j++) {
+      const int i = scanOff + j, page = j, y = page * 8, col = i == scanSel ? OLED_CLEAR : OLED_FILL;
+      if (i == scanSel) { oled.rect(1, y, 126, y + 7, OLED_FILL); oled.rect(0, y + 1, 127, y + 6, OLED_FILL); oled.invertText(true); }
+      char v[40];
+      if (i < nNets) {
+        const Net &n = nets[i];
+        if (i == scanSel && u8::length(n.ssid) > 17) {  // бегущая строка у выбранной
+          char lp[96];
+          snprintf(lp, sizeof lp, "%s    %s", n.ssid, n.ssid);
+          u8::copy(v, sizeof v, lp, modelScroll % (u8::length(n.ssid) + 4), 17);
+        } else u8::copy(v, sizeof v, n.ssid, 0, 17);
+        oled.setCursor(3, page); oled.print(v);
+        if (!strcmp(n.ssid, settings.staSsid)) { oled.setCursor(108, page); oled.print("*"); }  // сейчас выбрана
+        if (!n.open) for (int r = 0; r < 7; r++) for (int c = 0; c < 5; c++) if (LOCK[r] & (0x10 >> c)) oled.dot(118 + c, y + r, col);  // сеть с паролем
+      } else {
+        for (int k = 0; k < 7; k++) { oled.dot(3 + k, y + 3, col); oled.dot(6, y + k, col); }  // плюс
+        oled.setCursor(12, page); oled.print("Ввести вручную");
+      }
+      oled.invertText(false);
+    }
+    if (cnt > 8) oled.rect(126, 64 * scanOff / cnt, 127, 64 * (scanOff + 8) / cnt - 1, OLED_FILL);
+  }
+
+  void drawPreset() {  // список на весь экран: 8 строк
+    if (!settings.nPresets) {
+      oled.setCursor(0, 3); oled.print("Список пуст.");
+      oled.setCursor(0, 4); oled.print("Добавьте заготовки в");
+      oled.setCursor(0, 5); oled.print("веб-настройках.");
+      return;
+    }
+    for (int j = 0; j < 8 && presetOff + j < settings.nPresets; j++) {
+      const int i = presetOff + j, page = j;
+      const char *t = settings.presets[i];
+      char v[48];
+      if (i == presetSel && u8::length(t) > 20) {  // бегущая строка у выбранной
+        char lp[160];
+        snprintf(lp, sizeof lp, "%s    %s", t, t);
+        u8::copy(v, sizeof v, lp, modelScroll % (u8::length(t) + 4), 20);
+      } else u8::copy(v, sizeof v, t, 0, 20);
+      if (i == presetSel) { oled.rect(0, page * 8, 127, page * 8 + 7, OLED_FILL); oled.invertText(true); }
+      oled.setCursor(4, page); oled.print(v);
+      oled.invertText(false);
+    }
+    if (settings.nPresets > 8) oled.rect(126, 64 * presetOff / settings.nPresets, 127, 64 * (presetOff + 8) / settings.nPresets - 1, OLED_FILL);  // полоса прокрутки
+  }
+
+  void presetMove(int d) {
+    const int cnt = settings.nPresets;
+    presetSel = (presetSel + d + cnt) % cnt;
+    if (presetSel < presetOff) presetOff = presetSel; else if (presetSel >= presetOff + 8) presetOff = presetSel - 7;
+    modelScroll = 0; modelScrollAt = millis();
+  }
+
   void modelMove(int d) {
     const int cnt = settings.nModels + 1;
     modelSel = (modelSel + d + cnt) % cnt;
+    modelScroll = 0; modelScrollAt = millis();
     if (modelSel < modelOff) modelOff = modelSel; else if (modelSel >= modelOff + 6) modelOff = modelSel - 5;
   }
 
@@ -3125,12 +3514,12 @@ class App : public WebHooks {
       case KT_MODEL_NEW:
         if (!Settings::modelOk(t)) uiMsg = "Только a-z 0-9 ._:/-";
         else if (!settings.addModel(t)) uiMsg = "Список полон";
-        else { strlcpy(settings.model, t, sizeof settings.model); modelSel = settings.modelIndex(); modelOff = modelSel >= 6 ? modelSel - 5 : 0; }
+        else { strlcpy(settings.model, t, sizeof settings.model); modelScroll = 0; modelScrollAt = millis(); modelSel = settings.modelIndex(); modelOff = modelSel >= 6 ? modelSel - 5 : 0; if (kbBackSrc) uiMsg = "Выбрано!"; }
         break;
       default: break;
     }
     settings.touch(millis());
-    state = kbTarget == KT_MODEL_NEW ? ST_MODEL : ST_WSET;
+    state = kbTarget == KT_MODEL_NEW ? (kbBackSrc ? ST_MSRC : ST_MODEL) : ST_WSET;
   }
 
   void drawConfirm() {
@@ -3154,7 +3543,7 @@ class App : public WebHooks {
       if (d) fsx::removeDirRecursive(p); else LittleFS.remove(p);
     }
     files.fixDir();
-    if (settings.lastFile[0] && !LittleFS.exists(settings.lastFile)) { settings.lastFile[0] = 0; settings.touch(millis()); }
+    if (settings.lastFile[0] && !LittleFS.exists(settings.lastFile)) { settings.lastFile[0] = 0; settings.lastOpen = false; settings.touch(millis()); }
   }
 
   // секретные коды калькулятора (без WiFi)
@@ -3172,7 +3561,9 @@ class App : public WebHooks {
         if (!settings.aiReady()) showText("ИИ", "ИИ не настроен. Меню 0000, раздел ОПЦИИ, Настройки Wi-Fi: укажите сеть с интернетом и пароль. API-ключ ProxyAPI вводится на странице 192.168.4.1/settings (зажмите ОК в списке файлов).", false);
         else { kbTarget = KT_CHAT; kb.clear(); kb.open(); state = ST_AIKB; }
         break;
-      case Hub::MODEL: modelSel = max(0, settings.modelIndex()); modelOff = modelSel >= 6 ? modelSel - 5 : 0; uiMsg = nullptr; state = ST_MODEL; break;
+      case Hub::MODEL: srcSel = 0; modelScroll = 0; modelScrollAt = millis(); uiMsg = nullptr; state = ST_MSRC; break;
+      case Hub::NETTEST: netTest(); break;
+      case Hub::RESUME: settings.resume = !settings.resume; settings.touch(millis()); break;
       case Hub::BATSHOW: settings.batShow = !settings.batShow; settings.touch(millis()); break;
       case Hub::WIFI: wsetSel = 0; uiMsg = nullptr; state = ST_WSET; break;
       case Hub::FLIP: settings.leftHanded = !settings.leftHanded; applyOrientation(); settings.touch(millis()); break;
@@ -3269,6 +3660,10 @@ class App : public WebHooks {
       if (ok.longPress) { state = ST_HUB; draw(); return; }
       if (nu.pressed || nu.repeat) { wsetSel = (wsetSel + 3) % 4; uiMsg = nullptr; draw(); }
       if (nd.pressed || nd.repeat) { wsetSel = (wsetSel + 1) % 4; uiMsg = nullptr; draw(); }
+      if (ok.released && !ok.longFired && wsetSel == 2) {  // сеть для ИИ: сначала список найденных сетей
+        wchSel = 0; uiMsg = nullptr; state = ST_WCHOICE; draw();
+        return;
+      }
       if (ok.released && !ok.longFired) {
         static const KbTarget T[4] = {KT_AP_SSID, KT_AP_PASS, KT_STA_SSID, KT_STA_PASS};
         static const char *const HT[4] = {"Имя точки доступа", "Пароль точки доступа", "Имя сети для ИИ", "Пароль сети для ИИ"};
@@ -3280,14 +3675,96 @@ class App : public WebHooks {
       }
       return;
     }
-    if (state == ST_MODEL) {  // выбор модели ИИ
+    if (state == ST_WCHOICE) {  // выбор: ввести имя вручную / сканировать
       Button &nu = settings.leftHanded ? down : up, &nd = settings.leftHanded ? up : down;
-      if (ok.longPress) { state = ST_HUB; draw(); return; }
+      if (ok.longPress) { state = ST_WSET; draw(); return; }
+      if (nu.pressed || nu.repeat || nd.pressed || nd.repeat) { wchSel ^= 1; draw(); }
+      if (ok.released && !ok.longFired) {
+        if (wchSel == 0) { kbTarget = KT_STA_SSID; kb.edit(settings.staSsid, 32, "Имя сети для ИИ"); state = ST_AIKB; }
+        else { wifiScan(); scanSel = 0; scanOff = 0; modelScroll = 0; modelScrollAt = millis(); state = ST_WSCAN; }
+        draw();
+      }
+      return;
+    }
+    if (state == ST_WSCAN) {  // список сетей: ОК - выбрать, затем пароль; последняя строка - ввод имени вручную
+      Button &nu = settings.leftHanded ? down : up, &nd = settings.leftHanded ? up : down;
+      if (ok.longPress) { uiMsg = nullptr; state = ST_WSET; draw(); return; }
+      const int cnt = nNets + 1;
+      if (nu.pressed || nu.repeat) { scanMove(-1); draw(); }
+      if (nd.pressed || nd.repeat) { scanMove(1); draw(); }
+      if (ok.released && !ok.longFired) {
+        uiMsg = nullptr;
+        if (scanSel >= nNets) { kbTarget = KT_STA_SSID; kb.edit(settings.staSsid, 32, "Имя сети для ИИ"); state = ST_AIKB; }
+        else {
+          const Net &n = nets[scanSel];
+          if (strcmp(settings.staSsid, n.ssid)) { strlcpy(settings.staSsid, n.ssid, sizeof settings.staSsid); settings.staPass[0] = 0; }  // другая сеть - старый пароль не годится
+          settings.touch(now);
+          if (n.open) { settings.staPass[0] = 0; wsetSel = 3; state = ST_WSET; uiMsg = "Сеть выбрана"; }
+          else { kbTarget = KT_STA_PASS; kb.edit(settings.staPass, 63, "Пароль сети для ИИ"); state = ST_AIKB; }
+        }
+        (void)cnt;
+        draw();
+      }
+      return;
+    }
+    if (state == ST_PRESET) {  // заготовки запросов: ОК вставляет в поле ввода, зажать ОК - назад
+      Button &nu = settings.leftHanded ? down : up, &nd = settings.leftHanded ? up : down;
+      if (ok.longPress) { state = ST_AIKB; draw(); return; }
+      if (settings.nPresets && (nu.pressed || nu.repeat)) { presetMove(-1); draw(); }
+      if (settings.nPresets && (nd.pressed || nd.repeat)) { presetMove(1); draw(); }
+      if (settings.nPresets && ok.released && !ok.longFired) { kb.insertPrefix(settings.presets[presetSel]); state = ST_AIKB; draw(); }
+      return;
+    }
+    if (state == ST_MSRC) {  // выбор источника модели
+      Button &nu = settings.leftHanded ? down : up, &nd = settings.leftHanded ? up : down;
+      if (ok.longPress) { uiMsg = nullptr; state = ST_HUB; draw(); return; }
+      if (nu.pressed || nu.repeat) { srcSel = (srcSel + 2) % 3; uiMsg = nullptr; draw(); }
+      if (nd.pressed || nd.repeat) { srcSel = (srcSel + 1) % 3; uiMsg = nullptr; draw(); }
+      if (ok.released && !ok.longFired) {
+        uiMsg = nullptr;
+        if (srcSel == 0) { const int p = cat::provOf(settings.model); provSel = p >= 0 ? p : 0; state = ST_AIPROV; }
+        else if (srcSel == 1) { modelScroll = 0; modelScrollAt = now; modelSel = max(0, settings.modelIndex()); modelOff = modelSel >= 6 ? modelSel - 5 : 0; state = ST_MODEL; }
+        else { kbBackSrc = true; kbTarget = KT_MODEL_NEW; kb.edit("", cfg::MODEL_LEN - 1, "Новая модель (id)"); state = ST_AIKB; }
+        draw();
+      }
+      return;
+    }
+    if (state == ST_AIPROV) {  // карусель ИИ: значок слева, рекомендуемая модель справа
+      Button &nu = settings.leftHanded ? down : up, &nd = settings.leftHanded ? up : down;
+      if (ok.longPress) { state = ST_MSRC; draw(); return; }
+      if (nu.pressed || nu.repeat) { provSel = (provSel + cat::NP - 1) % cat::NP; draw(); }
+      if (nd.pressed || nd.repeat) { provSel = (provSel + 1) % cat::NP; draw(); }
+      if (ok.released && !ok.longFired) {
+        const cat::P &pr = cat::PROV[provSel];
+        aiModSel = 0;
+        for (int k = 0; k < cat::cnt(pr); k++) if (!strcmp(cat::at(pr, k).id, settings.model)) { aiModSel = k; break; }  // сразу на текущей
+        aiModOff = aiModSel >= 6 ? aiModSel - 5 : 0;
+        modelScroll = 0; modelScrollAt = now; uiMsg = nullptr;
+        state = ST_AIMOD; draw();
+      }
+      return;
+    }
+    if (state == ST_AIMOD) {  // модели выбранного ИИ
+      Button &nu = settings.leftHanded ? down : up, &nd = settings.leftHanded ? up : down;
+      if (ok.longPress) { uiMsg = nullptr; state = ST_AIPROV; draw(); return; }
+      if (nu.pressed || nu.repeat) { aiModMove(-1); uiMsg = nullptr; draw(); }
+      if (nd.pressed || nd.repeat) { aiModMove(1); uiMsg = nullptr; draw(); }
+      if (ok.released && !ok.longFired) {
+        strlcpy(settings.model, cat::at(cat::PROV[provSel], aiModSel).id, sizeof settings.model);
+        settings.touch(now);
+        uiMsg = "Выбрано!";
+        draw();
+      }
+      return;
+    }
+    if (state == ST_MODEL) {  // мой список моделей
+      Button &nu = settings.leftHanded ? down : up, &nd = settings.leftHanded ? up : down;
+      if (ok.longPress) { uiMsg = nullptr; state = ST_MSRC; draw(); return; }
       if (nu.pressed || nu.repeat) { modelMove(-1); uiMsg = nullptr; draw(); }
       if (nd.pressed || nd.repeat) { modelMove(1); uiMsg = nullptr; draw(); }
       if (ok.released && !ok.longFired) {
         if (modelSel < settings.nModels) { strlcpy(settings.model, settings.models[modelSel], sizeof settings.model); settings.touch(now); uiMsg = "Модель выбрана"; }
-        else { kbTarget = KT_MODEL_NEW; kb.edit("", cfg::MODEL_LEN - 1, "Новая модель (id)"); uiMsg = nullptr; state = ST_AIKB; }
+        else { kbBackSrc = false; kbTarget = KT_MODEL_NEW; kb.edit("", cfg::MODEL_LEN - 1, "Новая модель (id)"); uiMsg = nullptr; state = ST_AIKB; }
         draw();
       }
       return;
@@ -3296,15 +3773,27 @@ class App : public WebHooks {
       Button &nu = settings.leftHanded ? down : up, &nd = settings.leftHanded ? up : down;
       if (ok.longPress) {  // зажать ОК: на клавише - отмена выбора (назад к строкам), на выборе строки - выход из ИИ
         if (kb.back()) draw();
-        else { state = kbTarget == KT_CHAT ? exitTarget() : kbTarget == KT_MODEL_NEW ? ST_MODEL : ST_WSET; draw(); }
+        else { state = kbTarget == KT_CHAT ? exitTarget() : kbTarget == KT_MODEL_NEW ? (kbBackSrc ? ST_MSRC : ST_MODEL) : ST_WSET; draw(); }
         return;
       }
       AiKeyboard::Res r = kb.handle(nu.pressed || nu.repeat, nd.pressed || nd.repeat, ok.released && !ok.longFired);
       if (r == AiKeyboard::SEND) { if (kbTarget == KT_CHAT) aiAsk(kb.query()); else kbCommit(); lastActivity = millis(); draw(); }
+      else if (r == AiKeyboard::PRESET) { presetSel = 0; presetOff = 0; modelScroll = 0; modelScrollAt = millis(); state = ST_PRESET; draw(); }
       else if (r == AiKeyboard::REDRAW) draw();
       return;
     }
-    if (up.stable && down.stable) {  // обе кнопки дольше 0.4 с - калькулятор
+    Button &cUp = settings.leftHanded ? down : up, &cDown = settings.leftHanded ? up : down;
+    if (cUp.stable && ok.stable && !cDown.stable && state != ST_FLAPPY && state != ST_TETRIS && state != ST_PROMPT && state != ST_VIDEO) {  // верхняя кнопка + ОК дольше 0.4 с - меню 0000
+      if (!bothHeld) { bothHeld = true; bothDone = false; bothSince = now; }
+      else if (!bothDone && now - bothSince > 400) {
+        bothDone = true;
+        if (state == ST_MARK || state == ST_CONFIRM) files.endMark();
+        calc.reset(); backHub = false; hub.open();
+        state = ST_HUB; justWoke = true; draw();  // justWoke: дождаться отпускания кнопок, чтобы ОК не нажал пункт меню
+      }
+      return;
+    }
+    if (cDown.stable && ok.stable) {  // нижняя кнопка + ОК дольше 0.4 с - калькулятор (единственный способ его открыть)
       if (state == ST_VIEW && reader.bar && aiAnswer) {  // ответ ИИ: обе кнопки ~0.6 с - сохранить в файлы
         if (!bothHeld) { bothHeld = true; bothDone = false; bothSince = now; }
         else if (!bothDone && now - bothSince > 600) {
@@ -3326,7 +3815,7 @@ class App : public WebHooks {
       else if (!bothDone && now - bothSince > 400) {
         bothDone = true;
         if (state == ST_MARK || state == ST_CONFIRM) { files.endMark(); state = ST_LIST; draw(); }  // выход из режима удаления
-        else if (state != ST_CALC && state != ST_FLAPPY && state != ST_TETRIS && state != ST_PROMPT && state != ST_VIDEO) { calc.reset(); state = ST_CALC; draw(); }
+        else if (state != ST_CALC && state != ST_FLAPPY && state != ST_TETRIS && state != ST_PROMPT && state != ST_VIDEO) { calc.reset(); state = ST_CALC; justWoke = true; draw(); }
       }
       return;
     }
@@ -3354,10 +3843,13 @@ class App : public WebHooks {
           draw();
           break;
         }
-        if (upStep && reader.prev()) draw();
-        if (downStep && reader.next()) draw();
+        if (upStep && reader.prev()) { savePos(); draw(); }
+        if (downStep && reader.next()) { savePos(); draw(); }
         if (reader.bar && ok.longPress) { state = exitTarget(); draw(); break; }  // ИИ: зажать ОК - выход
-        if (ok.released && !ok.longFired) { state = reader.bar ? (aiView ? ST_AIKB : exitTarget()) : ST_LIST; draw(); }
+        if (ok.released && !ok.longFired) {
+          if (!reader.bar) { settings.lastOpen = false; settings.touch(now); }  // файл закрыт - при включении не открывать
+          state = reader.bar ? (aiView ? ST_AIKB : exitTarget()) : ST_LIST; draw();
+        }
         break;
       case ST_VIDEO:  // ОК - пауза, ▲ - сначала, ▼ - полоса прогресса, зажать ОК - выход
         if (navUp.pressed) { video.restart(now); draw(); }
@@ -3530,6 +4022,7 @@ class App : public WebHooks {
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
       delay(50);
       rgbTick(millis());
+      if (apWas) web.service();
       if (millis() - tDot >= 300) { tDot = millis(); drawStatus("Подключение", "к Wi-Fi", ++step); }
       if (!digitalRead(cfg::PIN_UP) || !digitalRead(cfg::PIN_DOWN) || !digitalRead(cfg::PIN_OK)) { cancel = true; break; }  // любая кнопка - отмена
     }
@@ -3553,6 +4046,11 @@ class App : public WebHooks {
       body += ",{\"role\":\"assistant\",\"content\":\""; jsonEsc(body, aiHist[i].a.c_str()); body += "\"}";
     }
     body += ",{\"role\":\"user\",\"content\":\""; body += qe; body += "\"}]}";
+    if (ESP.getMaxAllocHeap() < 45000) {  // TLS нужно ~40 КБ непрерывной памяти
+      aiDisconnect(apWas);
+      showText("Ошибка ИИ", "Недостаточно свободной памяти для защищённого соединения. Очистите историю чата (выйдите из чата с памятью) или перезагрузите устройство.", true);
+      return;
+    }
     WiFiClientSecure cli;
     cli.setInsecure();  // без проверки сертификата (экономит память и не требует хранить корневые сертификаты)
     HTTPClient http;
@@ -3569,7 +4067,7 @@ class App : public WebHooks {
     }
     aiDisconnect(apWas);
     String ans;
-    if (code == 200 && aijson::str(resp.c_str(), "content", ans, strstr(resp.c_str(), "\"message\"")) && ans.length()) {
+    if (code == 200 && aijson::str(resp.c_str(), "content", ans, strstr(strstr(resp.c_str(), "\"choices\"") ? strstr(resp.c_str(), "\"choices\"") : resp.c_str(), "\"message\"")) && ans.length()) {
       if (aiMem) aiHistPush(q, ans);
       kb.clear();
       showText("Ответ ИИ", ans, true);
@@ -3594,6 +4092,57 @@ class App : public WebHooks {
     showText("Ошибка ИИ", m, true);
   }
 
+  void restoreView() {  // после включения: тот же файл и та же страница
+    if (!settings.resume || !settings.lastOpen || !settings.lastFile[0]) return;
+    const Entry *e = files.current();
+    if (!e || e->isDir || e->isVideo || strcmp(e->path, settings.lastFile)) return;
+    if (e->isImage) reader.openImage(e->path);
+    else {
+      reader.openText(e->path);
+      oled.clear();
+      for (int i = 0; i < cfg::MAX_PAGES && reader.pagePos() < settings.lastPos; i++) { reader.draw(oled); if (!reader.next()) break; }  // страницы строятся по порядку
+      if (reader.pagePos() > settings.lastPos) reader.prev();
+    }
+    state = ST_VIEW;
+  }
+
+  void savePos() {  // запомнить страницу открытого файла (не ответа ИИ)
+    if (reader.bar) return;
+    settings.lastOpen = true; settings.lastPos = reader.pagePos(); settings.touch(millis());
+  }
+
+  void netTest() {  // проверка связи с сервером ProxyAPI
+    if (!settings.staSsid[0]) { showText("Проверка связи", "Не указана сеть Wi-Fi. Меню 0000, раздел ОПЦИИ, Настройки Wi-Fi.", false); return; }
+    const bool apWas = web.active();
+    drawStatus("Подключение", "к Wi-Fi", 0);
+    WiFi.mode(apWas ? WIFI_AP_STA : WIFI_STA);
+    WiFi.begin(settings.staSsid, settings.staPass[0] ? settings.staPass : nullptr);
+    uint32_t t0 = millis(), tDot = t0;
+    int step = 0;
+    bool cancel = false;
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
+      delay(50);
+      rgbTick(millis());
+      if (apWas) web.service();
+      if (millis() - tDot >= 300) { tDot = millis(); drawStatus("Подключение", "к Wi-Fi", ++step); }
+      if (!digitalRead(cfg::PIN_UP) || !digitalRead(cfg::PIN_DOWN) || !digitalRead(cfg::PIN_OK)) { cancel = true; break; }
+    }
+    int code = -1;
+    if (!cancel && WiFi.status() == WL_CONNECTED) {
+      drawStatus("Проверка связи", "с ProxyAPI", 1);
+      WiFiClientSecure cli;
+      cli.setInsecure();
+      HTTPClient http;
+      http.setConnectTimeout(8000);
+      http.setTimeout(8000);
+      if (http.begin(cli, "https://api.proxyapi.ru/")) { code = http.GET(); http.end(); }  // любой ответ сервера = связь есть
+    }
+    aiDisconnect(apWas);
+    justWoke = true;
+    if (cancel) { draw(); return; }
+    showText("Проверка связи", code > 0 ? "Есть соединение с сервером ProxyAPI." : "Нет соединения с сервером ProxyAPI.", false);
+  }
+
   void openSelected() {
     const Entry *e = files.current();
     if (!e) return;
@@ -3609,6 +4158,7 @@ class App : public WebHooks {
       reader.openText(e->path);
     state = ST_VIEW;
     rememberSelection();
+    settings.lastOpen = true; settings.lastPos = 0;
     draw();
   }
 
