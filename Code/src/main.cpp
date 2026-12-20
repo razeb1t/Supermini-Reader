@@ -115,6 +115,12 @@ constexpr int AI_Q_BYTES = 1000;             // макс. длина вопро�
 
 using Oled = razeOLED;
 
+// большие массивы - в PSRAM (освобождает внутреннюю ОЗУ для Wi-Fi и TLS); без PSRAM - обычная память, обнулено
+template <class T> static T *bigAlloc(size_t n) {
+  T *p = (T *)heap_caps_calloc(n, sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return p ? p : (T *)calloc(n, sizeof(T));
+}
+
 // Режимы заливки прямоугольника
 enum : uint8_t { OLED_CLEAR = 0, OLED_FILL = 1, OLED_STROKE = 2 };
 // Прямоугольник по двум углам (оба включительно): OLED_FILL - залить, OLED_CLEAR - стереть, OLED_STROKE - рамка
@@ -1260,7 +1266,7 @@ class Reader {
     f.close();
     if (rows >= 2) { promptMore = true; promptNext = off; }  // есть вторая строка — можно сдвинуться
   }
-  uint32_t pageOff[cfg::MAX_PAGES];  // начало каждой посещённой страницы
+  uint32_t *pageOff = bigAlloc<uint32_t>(cfg::MAX_PAGES);  // начало каждой посещённой страницы (16 КБ - в PSRAM)
   bool imgOk = false;
   uint8_t img[cfg::IMG_BYTES];
   static void msg(Oled &oled, const char *t) { ro_cur(oled, 0, 3); oled.print(t); }
@@ -1427,7 +1433,7 @@ class FileBrowser {
   int nMarks = 0;
   char marks[cfg::MAX_MARKS][cfg::PATH_LEN];
   enum { WIDTH = cfg::CHARS_PER_LINE - 2 };
-  Entry items[cfg::MAX_FILES];
+  Entry *items = bigAlloc<Entry>(cfg::MAX_FILES);  // ~46 КБ - в PSRAM
   int n = 0, sel = 0, top = 0, scrollPos = 0, trim0 = 0;
   uint32_t scrollAt = 0;
   char dir[cfg::PATH_LEN + 2];
@@ -5976,6 +5982,57 @@ class App : public WebHooks {
     while (aiHistN > 1 && aiHistBytes() > cfg::AI_HIST_BYTES) aiHistDropOldest();
   }
 
+  // POST тела из памяти "вручную": неполные write повторяются, обрыв соединения определяется, pct - на каком % отправки оборвалось
+  template <class C>
+  int rawPost(C &c, const String &url, const uint8_t *data, size_t len, String &body, int &pct) {
+    const bool https = url.startsWith("https://");
+    const int p = url.indexOf("://") + 3, slash = url.indexOf('/', p);
+    const String hostPort = slash < 0 ? url.substring(p) : url.substring(p, slash);
+    const String path = slash < 0 ? String("/") : url.substring(slash);
+    const int colon = hostPort.indexOf(':');
+    const String host = colon < 0 ? hostPort : hostPort.substring(0, colon);
+    const int port = colon < 0 ? (https ? 443 : 80) : hostPort.substring(colon + 1).toInt();
+    pct = 0;
+    if (!c.connect(host.c_str(), port, 10000)) return -1;
+    String h = String("POST ") + path + " HTTP/1.1\r\nHost: " + host + "\r\nContent-Type: " + voice::CONTENT_TYPE + "\r\nContent-Length: " + (unsigned)len + "\r\nUser-Agent: ESP32HTTPClient\r\nAccept: */*\r\nConnection: close\r\n";
+    if (settings.apiKey[0]) h += String("Authorization: Bearer ") + settings.apiKey + "\r\n";
+    h += "\r\n";
+    bool failed = c.write((const uint8_t *)h.c_str(), h.length()) != h.length();
+    size_t off = 0;
+    uint32_t last = millis();
+    while (!failed && off < len) {
+      const size_t w = c.write(data + off, min((size_t)1024, len - off));
+      if (w) { off += w; last = millis(); pct = off * 100 / len; }
+      else {
+        if (!c.connected() || millis() - last > 20000) { failed = true; break; }
+        delay(15);
+      }
+      delay(0);
+    }
+    if (failed) {  // сервер мог закрыть соединение, ответив ошибкой: читаем её, чтобы показать причину
+      const uint32_t tw = millis();
+      while (!c.available() && millis() - tw < 1500) delay(20);
+      if (!c.available()) return -3;
+    }
+    uint32_t t0 = millis();
+    while (!c.available() && c.connected() && millis() - t0 < 30000) delay(20);
+    if (!c.available()) return -11;
+    String line = c.readStringUntil('\n');
+    const int code = line.substring(line.indexOf(' ') + 1).toInt();
+    while (millis() - t0 < 30000) {  // заголовки ответа пропускаем
+      line = c.readStringUntil('\n');
+      if (line.length() <= 1) break;
+    }
+    body = "";
+    while ((c.connected() || c.available()) && millis() - t0 < 30000 && body.length() < 4096) {
+      while (c.available() && body.length() < 4096) body += (char)c.read();
+      delay(5);
+    }
+    const int a = body.indexOf('{'), z = body.lastIndexOf('}');  // ответ может прийти частями (chunked): берём сам JSON
+    if (a >= 0 && z > a) body = body.substring(a, z + 1);
+    return code;
+  }
+
   bool buttonDown() const { return !digitalRead(cfg::PIN_UP) || !digitalRead(cfg::PIN_DOWN) || !digitalRead(cfg::PIN_OK); }
 
   // Wi-Fi и (по возможности) точное время для проверки сертификата. false - отмена или ошибка (экран уже показан)
@@ -5997,19 +6054,9 @@ class App : public WebHooks {
       if (!cancel) showText(errorTitle, String("Не удалось подключиться к сети \"") + settings.staSsid + "\". Проверьте имя и пароль в настройках Wi-Fi.", true);
       return false;
     }
-    WiFi.setSleep(false);  // энергосбережение Wi-Fi обрывает долгую отправку и даёт ошибки -3/-11
-    constexpr time_t EARLIEST = 1704067200;
-    timeOk = time(nullptr) >= EARLIEST;
-    if (!timeOk) {
-      drawStatus("Синхронизация", "времени", 1);
-      configTime(0, 0, "time.cloudflare.com", "pool.ntp.org");
-      t0 = millis();
-      while (time(nullptr) < EARLIEST && millis() - t0 < 8000) {
-        if (buttonDown()) { aiDisconnect(apWas); justWoke = true; return false; }
-        delay(40);
-      }
-      timeOk = time(nullptr) >= EARLIEST;  // без времени работаем без проверки сертификата, а не падаем
-    }
+    WiFi.setSleep(false);
+    WiFi.setTxPower(WIFI_POWER_11dBm);  // пики тока Wi-Fi на 19.5 дБм просаживают питание от аккумулятора и рвут связь  // энергосбережение Wi-Fi обрывает долгую отправку и даёт ошибки -3/-11
+    timeOk = false;  // время не синхронизируем и сертификат не проверяем (как в обычных запросах ИИ): экономит внутреннюю ОЗУ и ~8 с
     return true;
   }
 
@@ -6056,38 +6103,33 @@ class App : public WebHooks {
     const bool apWas = web.active();
     bool timeOk = false;
     if (!connectProxy(apWas, title, timeOk)) return;
-    while (aiHistN && ESP.getMaxAllocHeap() < 50000) aiHistDropOldest();
-    if (ESP.getMaxAllocHeap() < 45000) {
+    while (aiHistN && ESP.getMaxAllocHeap() < 70000) aiHistDropOldest();
+    if (ESP.getMaxAllocHeap() < 28000) {  // порог мягкий: TLS без проверки сертификата проходит и на ~35 КБ
       aiDisconnect(apWas);
-      showText(title, "Недостаточно памяти для HTTPS. Перезагрузите устройство.", true);
+      showText(title, String("Мало памяти для HTTPS (") + (ESP.getMaxAllocHeap() / 1024) + " КБ). Перезагрузите устройство.", true);
       return;
     }
     drawStatus("Распознавание", "ждите текст", 1);
 
     String response, body;
-    int code = -1;
-    const bool https = url.startsWith("https://");
-    for (int attempt = 0; attempt < 3 && code <= 0; attempt++) {  // 1-я попытка с проверкой сертификата, 2-я без неё (сертификат мог смениться)
+    int code = -1, pct = 0;
+    for (int attempt = 0; attempt < 3 && code <= 0; attempt++) {  // 1-я попытка с проверкой сертификата, остальные без неё
       if (attempt) { drawStatus("Повтор", "запроса", 1); delay(400); }
-      WiFiClientSecure client;
-      if (attempt == 0 && timeOk && defHost) client.setCACert(PROXY_CA); else client.setInsecure();
-      WiFiClient plain;
-      HTTPClient http;
-      http.setReuse(false);
-      http.setConnectTimeout(10000);
-      http.setTimeout(30000);
-      if (https ? http.begin(client, url) : http.begin(plain, url)) {
-        http.addHeader("Content-Type", voice::CONTENT_TYPE);
-        if (settings.apiKey[0]) http.addHeader("Authorization", String("Bearer ") + settings.apiKey);
-        voice::MemoryStream payload(capture.data(), capture.size());
-        code = http.sendRequest("POST", &payload, payload.size());
-        if (code > 0) { body = http.getString(); if (code == 200) response = body; }
-        http.end();
+      if (url.startsWith("https://")) {
+        WiFiClientSecure client;
+        if (attempt == 0 && timeOk && defHost) client.setCACert(PROXY_CA); else client.setInsecure();
+        code = rawPost(client, url, capture.data(), capture.size(), body, pct);
+        client.stop();
+      } else {
+        WiFiClient plain;
+        code = rawPost(plain, url, capture.data(), capture.size(), body, pct);
+        plain.stop();
       }
+      if (code == 200) response = body;
     }
     aiDisconnect(apWas);
     if (code != 200) {
-      String message = code <= 0 ? "Нет защищённой связи с сервером." :
+      String message = code <= 0 ? String("Связь оборвалась, отправлено ") + pct + "%, ОЗУ " + (ESP.getMaxAllocHeap() / 1024) + " КБ." :
                        code == 401 ? "Проверьте API-ключ." :
                        code == 402 ? "Недостаточно средств на балансе." :
                        code == 429 ? "Слишком много запросов. Повторите позже." : "Сервер не распознал запись.";
