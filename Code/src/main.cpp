@@ -1,9 +1,14 @@
 #include <Arduino.h>
 #include <Wire.h>
-#include <GyverOLED.h>
+#include <stdarg.h>
+#include <algorithm>
+#include <razeOLED.h>  // ваша библиотека: lib/razeOLED/ (локально) или lib_deps = ВАШ_НИК/razeOLED (из реестра)
 #include <WiFi.h>
 #include <WebServer.h>
 #include <HTTPClient.h>
+#include <time.h>
+#include "proxy_ca.h"
+#include "voice.h"
 #include <WiFiClientSecure.h>
 #include <DNSServer.h>
 #include <esp_system.h>
@@ -80,10 +85,11 @@ inline int provOf(const char *id) { int p = -1; find(id, &p); return p; }
 
 namespace cfg {
 constexpr uint8_t PIN_SDA = 11, PIN_SCL = 13, PIN_UP = 5, PIN_DOWN = 7, PIN_OK = 6, PIN_RGB = 48;  // PIN_RGB - встроенный WS2812 на ESP32-S3 SuperMini
+constexpr int PIN_MIC_SCK = 8, PIN_MIC_WS = 10, PIN_MIC_SD = 9;  // микрофон INMP441 (I2S); L/R - на GND
 constexpr uint8_t PIN_BAT = 2;         // делитель аккумулятора (ADC1)
 constexpr float BAT_RATIO = 2.0f;      // делитель 1:1; подстройка по мультиметру: 2.0 -> 2.03 и т.п.
 constexpr int BAT_MAH = 350;           // ёмкость аккумулятора
-constexpr float BAT_MIN_OK = 3.0f, BAT_MAX_OK = 4.4f;  // замеры вне диапазона (заряд, выключатель) игнорируются
+constexpr float BAT_MIN_OK = 3.0f, BAT_MAX_OK = 4.0f;  // замеры вне диапазона (заряд, выключатель) игнорируются
 constexpr uint32_t BAT_FIRST_MS = 2000, BAT_STEP_MS = 5000;  // первый замер через 2 с, дальше каждые 5 с
 constexpr int MODEL_MAX = 12, MODEL_LEN = 40;          // список моделей ИИ
 constexpr const char *MODELS_PATH = "/_models.txt";
@@ -102,12 +108,25 @@ constexpr uint32_t SCROLL_MS = 300;    // скорость бегущей стр
 constexpr uint32_t SAVE_DELAY_MS = 800;
 constexpr const char *SETTINGS_PATH = "/_cfg.txt";
 constexpr const char *AI_PATH = "/_ai.txt";  // временный файл с ответом ИИ
-constexpr int AI_HIST_N = 10;                // пар вопрос/ответ в памяти чата
-constexpr size_t AI_HIST_BYTES = 75000;      // макс. объём истории, байт
-constexpr int AI_Q_BYTES = 240;              // макс. длина вопроса к ИИ в байтах
+constexpr int AI_HIST_N = 15;                // пар вопрос/ответ в памяти чата
+constexpr size_t AI_HIST_BYTES = 750000;     // макс. объём истории, байт
+constexpr int AI_Q_BYTES = 1000;             // макс. длина вопроса к ИИ в байтах (кириллица - 2 байта на символ, т.е. ~500 символов)
 }  
 
-using Oled = GyverOLED<SSD1306_128x64, OLED_BUFFER>;
+using Oled = razeOLED;
+
+// Режимы заливки прямоугольника
+enum : uint8_t { OLED_CLEAR = 0, OLED_FILL = 1, OLED_STROKE = 2 };
+// Прямоугольник по двум углам (оба включительно): OLED_FILL - залить, OLED_CLEAR - стереть, OLED_STROKE - рамка
+static inline void ro_rect(Oled &d, int x0, int y0, int x1, int y1, uint8_t m = OLED_FILL) {
+  if (x1 < x0) { int t = x0; x0 = x1; x1 = t; }
+  if (y1 < y0) { int t = y0; y0 = y1; y1 = t; }
+  const int w = x1 - x0 + 1, h = y1 - y0 + 1;
+  if (m == OLED_STROKE) d.drawRect(x0, y0, w, h, WHITE);
+  else d.fillRect(x0, y0, w, h, m == OLED_FILL ? WHITE : BLACK);
+}
+// Текстовый курсор: x в пикселях, строка - номер "страницы" (по 8 px), как в прежней разметке экранов
+static inline void ro_cur(Oled &d, int x, int page) { d.setCursor(x, page * 8); }
 
 namespace str {
 inline void trim(char *s) {
@@ -125,7 +144,7 @@ inline bool safeChars(const char *s) {
   return true;
 }
 inline bool safePath(const char *p) {
-  return p && p[0] == '/' && strlen(p) < (size_t)cfg::PATH_LEN && !strstr(p, "..") && safeChars(p);
+  return p && p[0] == '/' && strcmp(p, voice::PATH) && strlen(p) < (size_t)cfg::PATH_LEN && !strstr(p, "..") && safeChars(p);
 }
 inline bool endsWith(const char *s, const char *suffix) {
   size_t a = strlen(s), b = strlen(suffix);
@@ -197,7 +216,7 @@ template <class Fn> void scanDir(const char *dir, Fn fn) {
   while (f) {
     const char *p = f.path();
     if (!p || !*p) { snprintf(tmp, sizeof tmp, "%s%s", dir, f.name()); p = tmp; }
-    static const char *const HIDDEN[] = {cfg::SETTINGS_PATH, "/_cfg.tmp", "/_up.tmp", cfg::AI_PATH, cfg::BAT_PATH, cfg::MODELS_PATH, cfg::PRESETS_PATH};
+    static const char *const HIDDEN[] = {cfg::SETTINGS_PATH, "/_cfg.tmp", "/_up.tmp", cfg::AI_PATH, cfg::BAT_PATH, cfg::MODELS_PATH, cfg::PRESETS_PATH, voice::PATH};
     bool hide = false;
     for (const char *h : HIDDEN) if (!strcmp(p, h) || !strcmp(p, h + 1)) { hide = true; break; }  // только точное совпадение пути
     if (!hide) fn(p, f);
@@ -287,7 +306,9 @@ class Settings {
   char pass[65];
   char lastFile[cfg::PATH_LEN];
   char staSsid[33] = "", staPass[65] = "", apiKey[128] = "", model[40] = "openai/gpt-4o-mini";  // ИИ: сеть для запросов и ключ ProxyAPI
-  bool aiReady() const { return staSsid[0] && apiKey[0]; }
+  char sttEndpoint[128] = "", sttModel[40] = "";  // голосовой ввод: свой эндпоинт и модель (пусто - по умолчанию)
+  char endpoint[128] = "";  // свой эндпоинт ИИ (пусто - ProxyAPI)
+  bool aiReady() const { return staSsid[0] && (apiKey[0] || endpoint[0]); }
   bool batShow = true;  // индикатор заряда в списке файлов
   bool resume = true;   // после включения открыть тот же файл на той же странице
   bool lastOpen = false;  // на момент последнего сохранения файл был открыт в читалке
@@ -397,9 +418,9 @@ class Settings {
     if (!LittleFS.exists(cfg::SETTINGS_PATH)) return;
     File f = LittleFS.open(cfg::SETTINGS_PATH, "r");
     if (!f) return;
-    static char l[23][cfg::PATH_LEN];  // static: не занимать ~3 КБ стека
+    static char l[26][cfg::PATH_LEN];  // static: не занимать ~3 КБ стека
     int got = 0;
-    while (got < 23 && f.available()) {
+    while (got < 26 && f.available()) {
       fsx::readLine(f, l[got], cfg::PATH_LEN);
       str::trim(l[got]);
       got++;
@@ -428,6 +449,9 @@ class Settings {
     if (got > 20 && l[20][0]) resume = atoi(l[20]) == 1;
     if (got > 21 && l[21][0]) lastOpen = atoi(l[21]) == 1;
     if (got > 22 && l[22][0]) lastPos = (uint32_t)strtoul(l[22], nullptr, 10);
+    if (got > 23) strlcpy(endpoint, l[23], sizeof endpoint);
+    if (got > 24) strlcpy(sttEndpoint, l[24], sizeof sttEndpoint);
+    if (got > 25) strlcpy(sttModel, l[25], sizeof sttModel);
     if (!cat::find(model)) addModel(model);  // своя модель - в личный список (модели каталога туда не попадают)
   }
   void save() const {
@@ -457,6 +481,9 @@ class Settings {
     f.println(resume ? 1 : 0);
     f.println(lastOpen ? 1 : 0);
     f.println((unsigned long)lastPos);
+    f.println(endpoint);
+    f.println(sttEndpoint);
+    f.println(sttModel);
     const bool wrote = f.getWriteError() == 0;
     f.close();
     if (wrote) { LittleFS.remove(cfg::SETTINGS_PATH); LittleFS.rename("/_cfg.tmp", cfg::SETTINGS_PATH); }
@@ -515,7 +542,7 @@ class Calculator {
   }
 
   void draw(Oled &oled) const {
-    // Только оформление. Масштаб 1, весь текст на границах страниц (8 px) - так GyverOLED рисует чисто.
+    // Только оформление. Масштаб 1, весь текст на границах страниц (8 px) - так текст рисуется чисто.
     // Дисплей: рамка, ввод или результат слева направо
     char line[32];
     if (result[0]) snprintf(line, sizeof line, "=%s", result);
@@ -523,13 +550,13 @@ class Calculator {
     int len = u8::length(line);
     if (len > 19) { char t[32]; u8::copy(t, sizeof t, line, len - 19, 19); strlcpy(line, t, sizeof line); len = 19; }
     // Скруглённая рамка из сплошных линий (углы - короткие диагонали, без отдельных точек)
-    oled.line(2, 1, 125, 1);   oled.line(2, 21, 125, 21);
-    oled.line(0, 3, 0, 19);    oled.line(127, 3, 127, 19);
-    oled.line(0, 3, 2, 1);     oled.line(125, 1, 127, 3);
-    oled.line(0, 19, 2, 21);   oled.line(125, 21, 127, 19);
-    oled.setCursor(5, 1);
+    oled.drawLine(2, 1, 125, 1);   oled.drawLine(2, 21, 125, 21);
+    oled.drawLine(0, 3, 0, 19);    oled.drawLine(127, 3, 127, 19);
+    oled.drawLine(0, 3, 2, 1);     oled.drawLine(125, 1, 127, 3);
+    oled.drawLine(0, 19, 2, 21);   oled.drawLine(125, 21, 127, 19);
+    ro_cur(oled, 5, 1);
     oled.print(line);
-    if (!result[0]) oled.line(5 + len * 6, 8, 5 + len * 6, 14);  // курсор ввода
+    if (!result[0]) oled.drawLine(5 + len * 6, 8, 5 + len * 6, 14);  // курсор ввода
 
     const int BTN_W = 32, CHAR_W = 6, CHAR_H = 8, BTN_CHARS = 5, FIRST_ROW = 3;
 
@@ -545,13 +572,13 @@ class Calculator {
         bool isSel = (row * COLS + col) == sel;
         if (isSel) {
           // плашка: по одному срезанному пикселю в каждом углу (сплошные прямоугольники, без отдельных точек)
-          oled.rect(colX + 2, btnY - 1, colX + BTN_W - 3, btnY + 7, OLED_FILL);
-          oled.rect(colX + 1, btnY,     colX + BTN_W - 2, btnY + 6, OLED_FILL);
-          oled.invertText(true);
+          ro_rect(oled, colX + 2, btnY - 1, colX + BTN_W - 3, btnY + 7, OLED_FILL);
+          ro_rect(oled, colX + 1, btnY,     colX + BTN_W - 2, btnY + 6, OLED_FILL);
+          oled.setTextColor(BLACK, WHITE);
         }
-        oled.setCursor(textX, lineY);
+        ro_cur(oled, textX, lineY);
         oled.print(label);
-        if (isSel) oled.invertText(false);
+        if (isSel) oled.setTextColor(WHITE);
       }
     }
   }
@@ -640,6 +667,83 @@ const char *const Calculator::KEYS[Calculator::ROWS][Calculator::COLS] = {
   {"1", "2", "3", "-"},
   {"0", ".", "=", "+"}
 };
+
+// ---- Формулы в тексте: LaTeX между $...$ (дроби, корни, степени, \\sum, \\int, \\log ...) рисует движок формул библиотеки.
+// Работает и для ответов ИИ, и для файлов-шпаргалок.
+namespace rich {
+
+// ИИ иногда пишет LaTeX без знаков $: \text{CuO} + \text{H}_2\text{O} \neq ...
+// Находим такие места (начинаются с \команды и тянутся по "формульным" словам) и сами берём их в $...$
+static bool op(char c) { return c == '+' || c == '-' || c == '*' || c == '/' || c == '=' || c == '<' || c == '>'; }
+static bool mathy(const String &s, size_t a, size_t b) {  // слово [a,b) похоже на часть формулы
+  bool allOp = true;
+  for (size_t i = a; i < b; i++) {
+    const char c = s[i];
+    if (c == '\\' || c == '^' || c == '_' || c == '{' || c == '}' || c == '=' || c == '<' || c == '>' || c == '+') return true;
+    if (!op(c)) allOp = false;
+  }
+  return allOp;
+}
+static void wrap(String &s) {
+  String out;
+  const size_t n = s.length();
+  bool in = false;
+  for (size_t i = 0; i < n;) {
+    const char c = s[i];
+    if (c == '$') { in = !in; out += c; i++; continue; }
+    if (c == '\n') { in = false; out += c; i++; continue; }
+    if (in || c != '\\' || i + 1 >= n || !isalpha((uint8_t)s[i + 1])) { out += c; i++; continue; }
+    size_t ts = i;  // начало слова, в котором стоит команда (например x=\frac...)
+    while (ts > 0 && s[ts - 1] != ' ' && s[ts - 1] != '\n' && s[ts - 1] != '$') ts--;
+    if (ts < i) out.remove(out.length() - (i - ts));
+    size_t j = ts, good = ts;
+    for (;;) {
+      size_t k = j;
+      while (k < n && s[k] != ' ' && s[k] != '\n' && s[k] != '$') k++;
+      bool allOp = true;
+      for (size_t t = j; t < k; t++) if (!op(s[t])) { allOp = false; break; }
+      if (!allOp || j == ts) good = k;   // слово из одних знаков в конце формулы не берём
+      if (k >= n || s[k] != ' ') break;
+      size_t m = k;
+      while (m < n && s[m] == ' ') m++;
+      size_t e = m;
+      while (e < n && s[e] != ' ' && s[e] != '\n' && s[e] != '$') e++;
+      if (e == m || !mathy(s, m, e)) break;
+      j = m;
+    }
+    size_t e = good;
+    while (e > ts + 1 && strchr(",.;:!?", s[e - 1])) e--;   // знак препинания после формулы остаётся текстом
+    out += '$'; out += s.substring(ts, e); out += '$';
+    i = e;
+  }
+  s = out;
+}
+
+
+static void prep(String &s) {  // убрать то, чего нет в шрифте, и привести формулы к виду $...$
+  static const char *const R[][2] = {
+    {"\xC2\xA0", " "}, {"\xC2\xAB", "\""}, {"\xC2\xBB", "\""}, {"\xC2\xAD", ""},
+    {"\xE2\x80\x93", "-"}, {"\xE2\x80\x94", "-"}, {"\xE2\x80\x95", "-"},
+    {"\xE2\x80\x98", "'"}, {"\xE2\x80\x99", "'"}, {"\xE2\x80\x9A", "'"},
+    {"\xE2\x80\x9C", "\""}, {"\xE2\x80\x9D", "\""}, {"\xE2\x80\x9E", "\""},
+    {"\xE2\x80\xA6", "..."}, {"\xE2\x80\xA2", "*"},
+    {"\xE2\x80\x8B", ""}, {"\xE2\x80\x8C", ""}, {"\xE2\x80\x8D", ""}, {"\xEF\xBB\xBF", ""},
+    {"$$", "$"}, {"\\(", "$"}, {"\\)", "$"}, {"\\[", "$"}, {"\\]", "$"}};
+  for (const auto &r : R) s.replace(r[0], r[1]);
+  String t;                                   // чистка: перевод строки оставляем, управляющие убираем, табы в пробелы
+  t.reserve(s.length());
+  for (size_t i = 0; i < s.length();) {
+    const uint8_t c = (uint8_t)s[i];
+    if (c == '\t') { t += ' '; i++; }
+    else if (c < 0x20 && c != '\n') i++;
+    else if (c >= 0xF0) i += 4;               // эмодзи и прочие 4-байтные символы - в шрифте их нет
+    else { t += (char)c; i++; }
+  }
+  s = t;
+  wrap(s);
+}
+
+}  // namespace rich
 
 class LineReader {
  public:
@@ -766,10 +870,18 @@ class LineReader {
 class Reader {
  public:
   bool bar = false;  // полоса прокрутки справа (для ответов ИИ)
-  void openText(const char *path) {
+
+  // Позиция в файле с формулами: off - начало строки файла у верхнего края экрана, y - сдвиг вниз внутри неё (px, всегда на границе
+  // экранной строки). Страница показывает только целые строки; где начнётся следующая страница, считает draw (nOff, nY).
+  struct RichPos { uint32_t off = 0; int y = 0; uint32_t nOff = 0; int nY = 0; int lineNext = 0; bool end = false, valid = false; };
+
+  void openText(const char *path, bool md = false) {  // md: всегда режим с форматированием (ответы ИИ); иначе - если в файле есть формулы или markdown
     strlcpy(file, path, sizeof file);
     bar = false;
     isImage = false;
+    richOn = false;
+    mdOn = true;  // markdown работает во всех файлах, где он есть
+    totalPages = 0;
     page = 0;
     hasNext = false;
     pageOff[0] = 0;
@@ -779,11 +891,26 @@ class Reader {
     lr.begin(f, 0);
     lr.skipLine();  
     pageOff[0] = lr.position();
+    if (md || str::endsWith(path, ".md") || hasFormulas(f, pageOff[0])) {  // в файле есть markdown или формулы -> потоковый режим: файл любого размера, читается кусками
+      richOn = true;
+      rp = RichPos(); pp = RichPos(); histN = 0; rpIdx = 0; rpIdxOk = true;
+      rp.off = pageOff[0];
+    } else if (f.size() - pageOff[0] <= PLAIN_COUNT_MAX) {  // обычный файл: считаем страницы заранее для ровного бегунка
+      LineReader lc;
+      lc.begin(f, pageOff[0]);
+      char ln[cfg::CHARS_PER_LINE * 4 + 1];
+      int lines = 0;
+      while (lc.nextLine(ln, sizeof ln, nullptr)) lines++;
+      totalPages = lines ? (lines + cfg::SCREEN_ROWS - 1) / cfg::SCREEN_ROWS : 1;
+    } else totalPages = -1;
   }
+  bool isRich() const { return richOn; }
+  void setRichPos(uint32_t off) { rp.off = off < pageOff[0] ? pageOff[0] : off; rp.y = 0; rp.valid = false; histN = 0; rpIdx = 0; rpIdxOk = false; }
   void openImage(const char *path) {
     strlcpy(file, path, sizeof file);
     bar = false;
     isImage = true;
+    richOn = false;
     imgOk = false;
     File f = LittleFS.open(file, "r");
     if (!f) return;
@@ -792,13 +919,21 @@ class Reader {
     if (n < cfg::IMG_BYTES) memset(img + n, 0, cfg::IMG_BYTES - n);
     imgOk = true;
   }
-  uint32_t pagePos() const { return pageOff[page]; }
+  uint32_t pagePos() const { return richOn ? rp.off : pageOff[page]; }  // для файла с формулами - смещение строки наверху экрана
   bool next() {
+    if (richOn) {  // следующая страница: целиком, как в обычном файле
+      if (!rp.valid || rp.end) return false;
+      if (histN == HIST) { memmove(hist, hist + 1, (HIST - 1) * sizeof(hist[0])); histN--; }
+      hist[histN].off = rp.off; hist[histN].y = rp.y; histN++;
+      rp.off = rp.nOff; rp.y = rp.nY; rp.valid = false; rpIdx++;
+      return true;
+    }
     if (!hasNext || page + 1 >= cfg::MAX_PAGES) return false;
     pageOff[++page] = nextOff;
     return true;
   }
   bool prev() {
+    if (richOn) return richPrev();
     if (page <= 0) return false;
     page--;
     return true;
@@ -806,20 +941,22 @@ class Reader {
 
   // ---- суфлёр: построчная прокрутка с первой страницы; страница и её смещения не меняются,
   // поэтому после выхода экран выглядит ровно как до запуска
-  bool canPrompt() const { return !isImage && page == 0; }
-  void promptStart() { prompting = true; promptMore = false; promptOff = pageOff[0]; }
+  bool canPrompt() const { return !isImage && (richOn ? (rp.off <= pageOff[0] && rp.y <= 0) : page == 0); }
+  void promptStart() { prompting = true; promptMore = false; promptOff = pageOff[0]; if (richOn) { pp = RichPos(); pp.off = pageOff[0]; } }
   void promptStop() { prompting = false; }
   bool promptAdvance() {  // false = текст закончился
+    if (richOn) { if (!pp.valid || pp.end) return false; pp.y = pp.lineNext; pp.valid = false; return true; }  // на одну экранную строку
     if (!promptMore) return false;
     promptOff = promptNext;
     return true;
   }
 
   void draw(Oled &oled) {
+    if (richOn && !isImage) { richDraw(oled, prompting ? pp : rp, prompting ? -1 : (rpIdxOk ? rpIdx : -1)); return; }
     if (prompting && !isImage) { drawPrompt(oled); return; }
     if (isImage) {
       if (!imgOk) { msg(oled, "Ошибка чтения"); return; }
-      oled.drawBitmap(0, 0, img, 128, 64);
+      memcpy(oled.buffer(), img, cfg::IMG_BYTES);  // img уже в формате страниц SSD1306
       return;
     }
     File f = LittleFS.open(file, "r");
@@ -830,30 +967,274 @@ class Reader {
     int rows = 0;
     for (; rows < cfg::SCREEN_ROWS; rows++) {
       if (!lr.nextLine(line, sizeof line, nullptr)) break;
-      oled.setCursor(0, rows);
+      ro_cur(oled, 0, rows);
       oled.print(line);
     }
     uint32_t off = 0;
     hasNext = rows == cfg::SCREEN_ROWS && lr.nextLine(line, sizeof line, &off);
     if (hasNext) nextOff = off;
-    if (page > 0 || hasNext) {  // полоса прокрутки справа во всех текстовых файлах
-      uint32_t sz = f.size();
-      int ty = !hasNext ? 54 : sz ? (int)((54UL * pageOff[page]) / sz) : 0;
-      for (int y = 0; y < 64; y += 4) oled.dot(127, y, 1);
-      oled.rect(126, ty, 127, ty + 9, OLED_FILL);
+    if (page > 0 || hasNext) {  // бегунок: размер = доля файла на экране, положение = где этот кусок в файле
+      const uint32_t sz = f.size(), base = pageOff[0];
+      if (sz > base) drawBarPages(oled, page, totalPages > 0 ? totalPages : pagesTotal(page, !hasNext, (hasNext ? nextOff : pageOff[page]) - base, sz - base));
     }
     f.close();
     if (rows == 0 && page == 0) msg(oled, "Пусто");
   }
 
  private:
+  static const int ROW_PX = 9;               // шаг прокрутки в режиме формул (одна строка текста)
+  static const size_t MAX_LINE = 4000;       // строка файла длиннее режется по пробелу (защита памяти)
+  static const uint32_t RICH_COUNT_MAX = 16384;   // файлы с формулами до этого размера: число страниц считаем точно
+  static const uint32_t PLAIN_COUNT_MAX = 98304;  // обычные файлы: то же
+  int totalPages = 0;                        // 0 - ещё не считали, -1 - файл большой, оцениваем
+  uint32_t lastSz = 0;
   char file[cfg::PATH_LEN] = "";
   bool isImage = false;
+  bool richOn = false, mdOn = false;
+  RichPos rp, pp;                            // обычное чтение и суфлёр
+  static const int HIST = 48;                // сколько последних страниц помним для листания назад
+  struct { uint32_t off; int y; } hist[HIST];
+  int histN = 0, rpIdx = 0;
+  bool rpIdxOk = true;
+  Oled *lastO = nullptr;
   int page = 0;
   bool hasNext = false;
   uint32_t nextOff = 0;
   bool prompting = false, promptMore = false;
   uint32_t promptOff = 0, promptNext = 0;
+
+  // есть ли в файле формулы или markdown: пара $...$ в одной строке (открывающий $ без пробела после него, закрывающий без пробела перед ним,
+  // чтобы "5$ и 3$" не считалось формулой), \команда (\frac, \sum, \log ...), заголовки #, списки - * +, цитаты >, **, ~~, `код`, [текст](ссылка).
+  // Просматривается весь файл.
+  static bool hasFormulas(File &f, uint32_t from) {
+    f.seek(from);
+    uint8_t b[256];
+    bool bs = false, open = false, afterOpen = false, ls = true;
+    uint8_t prev = 0, lm = 0;
+    for (;;) {
+      int n = (int)f.read(b, sizeof b);
+      if (n <= 0) return false;
+      for (int i = 0; i < n; i++) {
+        const uint8_t c = b[i];
+        if (bs && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return true;
+        bs = (c == '\\');
+        if (afterOpen) { afterOpen = false; if (c == ' ' || c == '\n') open = false; else if (c == '$') return true; }  // "$$" - формула
+        if (lm) { if (c == ' ' || (c == lm && lm != '+' && lm != '>')) return true; lm = 0; }  // "# ", "- ", "> ", "---", "##"
+        if (c == '\n') { ls = true; open = false; }
+        else if (ls) { if (c == '#' || c == '-' || c == '*' || c == '+' || c == '>') { lm = c; ls = false; } else if (c != ' ') ls = false; }
+        if ((c == '*' && prev == '*') || (c == '~' && prev == '~') || c == '`' || (c == '(' && prev == ']')) return true;
+        if (c == '$') {
+          if (!open) { open = true; afterOpen = true; }
+          else if (prev != ' ') return true;
+          else open = false;
+        }
+        prev = c;
+      }
+    }
+  }
+
+  // Читает с позиции from строки файла в out (включая '\n'): одну строку (oneLine) или несколько, пока не наберётся maxBytes.
+  // Возвращает позицию после прочитанного.
+  uint32_t readLines(File &f, uint32_t from, String &out, size_t maxBytes, bool oneLine) {
+    out = "";
+    out.reserve(maxBytes + 64);
+    f.seek(from);
+    uint8_t b[64];
+    uint32_t pos = from;
+    size_t lineLen = 0;
+    for (;;) {
+      int n = (int)f.read(b, sizeof b);
+      if (n <= 0) return pos;
+      for (int i = 0; i < n; i++) {
+        const uint8_t c = b[i];
+        out += (char)c; pos++; lineLen++;
+        if (c == '\n') {
+          lineLen = 0;
+          if (oneLine || out.length() >= maxBytes) return pos;
+        } else if (lineLen >= MAX_LINE && c == ' ') return pos;  // очень длинная строка: режем по пробелу
+      }
+    }
+  }
+
+  // Начало строки, которая идёт перед строкой, начавшейся с off (не дальше MAX_LINE байт назад).
+  uint32_t prevLine(uint32_t off) {
+    const uint32_t base = pageOff[0];
+    if (off <= base) return base;
+    File f = LittleFS.open(file, "r");
+    if (!f) return base;
+    const uint32_t limit = off > base + MAX_LINE ? off - MAX_LINE : base;
+    uint32_t hi = off;
+    uint8_t b[128];
+    while (hi > limit) {
+      const uint32_t lo = hi - limit > sizeof b ? hi - sizeof b : limit;
+      f.seek(lo);
+      const int n = (int)f.read(b, hi - lo);
+      for (int k = n - 1; k >= 0; k--) {
+        const uint32_t pos = lo + (uint32_t)k;
+        if (pos == off - 1) continue;           // последний байт предыдущей строки ('\n')
+        if (b[k] == '\n') return pos + 1;
+      }
+      hi = lo;
+    }
+    uint32_t r = limit;                          // перевода строки нет: начало текста или обрезка длинной строки
+    if (r > base) {
+      f.seek(r);
+      uint8_t c;
+      while (f.read(&c, 1) == 1 && u8::isCont(c)) r++;  // не начинать с середины символа
+    }
+    return r;
+  }
+
+  // Бегунок справа: [a, b) - какая часть из total байт текста видна. Высота пропорциональна видимой доле
+  // (2 страницы - половина экрана), положение - месту в файле.
+  // Бегунок по номерам страниц: высота = 1/N экрана, сдвиг на один шаг за страницу (2 страницы - половина экрана).
+  static void drawBarPages(Oled &o, int idx, int n) {
+    if (n < 2) return;
+    if (idx < 0) idx = 0;
+    if (idx > n - 1) idx = n - 1;
+    int h = 64 / n;
+    if (h < 6) h = 6;
+    const int top = (idx * (64 - h) + (n - 1) / 2) / (n - 1);
+    for (int y = 0; y < 64; y += 4) o.drawPixel(127, y, 1);  // дорожка
+    ro_rect(o, 126, top, 127, top + h - 1, OLED_FILL);
+  }
+  // Сколько всего страниц: если конец уже виден - ровно столько, сколько прошли; иначе оценка по среднему размеру страницы.
+  static int pagesTotal(int idx, bool end, uint32_t usedBytes, uint32_t totalBytes) {
+    if (end) return idx + 1;
+    const uint32_t avg = usedBytes / (uint32_t)(idx + 1);
+    int n = avg ? (int)((totalBytes + avg - 1) / avg) : idx + 2;
+    return n < idx + 2 ? idx + 2 : n;
+  }
+  static void drawBar(Oled &o, uint32_t a, uint32_t b, uint32_t total) {
+    if (total == 0) return;
+    int top = (int)(64ULL * a / total), bot = (int)(64ULL * b / total);
+    int h = bot - top;
+    if (h < 6) h = 6;
+    if (h > 64) h = 64;
+    if (top + h > 64) top = 64 - h;
+    for (int y = 0; y < 64; y += 4) o.drawPixel(127, y, 1);  // дорожка
+    ro_rect(o, 126, top, 127, top + h - 1, OLED_FILL);
+  }
+
+  bool richPrev() {  // предыдущая страница
+    if (rp.off <= pageOff[0] && rp.y <= 0) return false;
+    if (rpIdx > 0) rpIdx--;
+    if (histN > 0) { histN--; rp.off = hist[histN].off; rp.y = hist[histN].y; rp.valid = false; return true; }
+    return richBackFallback();
+  }
+
+  // Если история страниц пуста (например, после запуска с сохранённой позиции): отступаем назад примерно на экран.
+  bool richBackFallback() {
+    if (!lastO) return false;
+    File f = LittleFS.open(file, "r");
+    if (!f) return false;
+    Oled &o = *lastO;
+    const uint32_t base = pageOff[0];
+    o.setTextSize(1); o.setRightMargin(4); o.setLineSpacing(0); o.setMarkdown(mdOn);
+    String t;
+    int acc = rp.y;
+    uint32_t off = rp.off;
+    while (acc < 64 && off > base) {
+      off = prevLine(off);
+      readLines(f, off, t, MAX_LINE, true);
+      rich::prep(t);
+      acc += o.measureRich(t.c_str());
+    }
+    o.setRightMargin(0); o.setLineSpacing(1); o.setMarkdown(false);
+    rp.off = off; rp.y = acc > 64 ? acc - 64 : 0; rp.valid = false;
+    return true;
+  }
+
+  // Раскладка одной страницы с формулами от p.off: рисует её (или только считает, если dry) и находит начало следующей.
+  // Файл читается кусками - любой размер, память почти не растёт. Рисуются только целые строки.
+  bool richLayout(Oled &o, RichPos &p, bool dry, int &stopYs) {
+    File f = LittleFS.open(file, "r");
+    if (!f) { if (!dry) msg(o, "Ошибка чтения"); return false; }
+    const uint32_t sz = f.size(), base = pageOff[0];
+    lastSz = sz;
+    if (sz <= base) { if (!dry) msg(o, "Пусто"); return false; }
+    if (p.off >= sz) { p.off = base; p.y = 0; }
+    o.setTextSize(1);
+    o.setTextColor(WHITE);
+    o.setRightMargin(4);                         // справа место под бегунок
+    o.setLineSpacing(0);                         // строки вплотную, как в обычном файле
+    o.setMarkdown(mdOn);
+    String t;
+    uint32_t nOff = base;
+    int nY = 0;
+    bool stopped = false, eof = false;
+    stopYs = 64;
+    for (int guard = 0; guard < 8; guard++) {
+      if (guard > 0 && !dry) o.clear();          // позицию уточнили - рисуем заново
+      stopped = false; eof = false;
+      uint32_t off = p.off;
+      int cy = 0;
+      bool first = true, redo = false;
+      o.richBegin(64);
+      for (;;) {
+        const uint32_t no = readLines(f, off, t, MAX_LINE, true);
+        if (no == off) { eof = true; break; }
+        const bool hasN = no < sz;
+        rich::prep(t);
+        if (first && p.y > 0) {                  // сдвиг внутри верхней строки файла
+          const int h = o.measureRich(t.c_str());
+          if (p.y >= h && hasN) { p.y -= h; p.off = no; redo = true; break; }  // сдвиг больше строки -> берём следующую
+        }
+        const int startCy = cy - (first ? p.y : 0);
+        o.setCursor(0, startCy);
+        o.printRich(t.c_str());
+        if (first) {
+          if (p.y > 0 && o.richEdgeTop() < 0) { p.y += o.richEdgeTop(); redo = true; break; }  // встаём на границу экранной строки
+          p.lineNext = p.y + o.richEdgeTop() + o.richEdgeH();                                   // где начнётся следующая экранная строка
+          if (p.lineNext <= p.y) p.lineNext = p.y + ROW_PX;
+        }
+        if (o.richStopped()) { nOff = off; nY = o.richStopY() - startCy; stopYs = o.richStopY(); stopped = true; break; }
+        cy = o.getCursorY();
+        off = no;
+        if (!hasN) { eof = true; break; }
+        if (cy >= 64) { nOff = no; nY = 0; break; }
+        first = false;
+      }
+      if (!redo) break;
+    }
+    o.setRightMargin(0);
+    o.setLineSpacing(1);
+    o.setMarkdown(false);
+    p.end = eof && !stopped;
+    p.nOff = nOff; p.nY = nY;
+    if (!p.end && p.nOff == p.off && p.nY <= p.y) p.nY = p.y + ROW_PX;  // страница обязана сдвигаться вперёд
+    p.valid = true;
+    return true;
+  }
+
+  // Сколько всего страниц (без рисования): для небольших файлов считаем точно, чтобы бегунок был ровным.
+  int richCount(Oled &o) {
+    RichPos q;
+    q.off = pageOff[0];
+    int n = 1, sy = 64;
+    o.setDry(true);
+    while (n < cfg::MAX_PAGES && richLayout(o, q, true, sy) && !q.end) { q.off = q.nOff; q.y = q.nY; n++; }
+    o.setDry(false);
+    return n;
+  }
+
+  void richDraw(Oled &o, RichPos &p, int idx) {  // idx - номер страницы (если известен) для бегунка
+    lastO = &o;
+    if (totalPages == 0) {
+      File f = LittleFS.open(file, "r");
+      totalPages = (f && f.size() - pageOff[0] <= RICH_COUNT_MAX) ? richCount(o) : -1;  // -1: большой файл, число страниц оцениваем
+    }
+    int stopYs = 64;
+    if (!richLayout(o, p, false, stopYs)) return;
+    const uint32_t base = pageOff[0], sz = lastSz;
+    if (!p.end && stopYs < 64) o.fillRect(0, stopYs, 128, 64 - stopYs, BLACK);  // под последней целой строкой ничего лишнего не остаётся
+    if (!(p.off <= base && p.y <= 0 && p.end)) {   // весь текст на одном экране - бегунка нет
+      if (idx >= 0 && totalPages > 0) drawBarPages(o, idx, totalPages);
+      else if (idx >= 0) drawBarPages(o, idx, pagesTotal(idx, p.end, p.nOff - base, sz - base));
+      else drawBar(o, p.off - base, p.end ? sz - base : p.nOff - base, sz - base);
+    }
+  }
+
   void drawPrompt(Oled &oled) {
     promptMore = false;
     File f = LittleFS.open(file, "r");
@@ -865,7 +1246,7 @@ class Reader {
     int rows = 0;
     for (; rows < cfg::SCREEN_ROWS; rows++) {
       if (!lr.nextLine(line, sizeof line, rows == 1 ? &off : nullptr)) break;
-      oled.setCursor(0, rows);
+      ro_cur(oled, 0, rows);
       oled.print(line);
     }
     // Боковая полоса прокрутки суфлёра: положение бегунка зависит
@@ -873,8 +1254,8 @@ class Reader {
     uint32_t sz = f.size();
     int ty = sz ? (int)((54ULL * promptOff) / sz) : 0;
     if (ty > 54) ty = 54;
-    for (int y = 0; y < 64; y += 4) oled.dot(127, y, 1);
-    oled.rect(126, ty, 127, ty + 9, OLED_FILL);
+    for (int y = 0; y < 64; y += 4) oled.drawPixel(127, y, 1);
+    ro_rect(oled, 126, ty, 127, ty + 9, OLED_FILL);
 
     f.close();
     if (rows >= 2) { promptMore = true; promptNext = off; }  // есть вторая строка — можно сдвинуться
@@ -882,8 +1263,9 @@ class Reader {
   uint32_t pageOff[cfg::MAX_PAGES];  // начало каждой посещённой страницы
   bool imgOk = false;
   uint8_t img[cfg::IMG_BYTES];
-  static void msg(Oled &oled, const char *t) { oled.setCursor(0, 3); oled.print(t); }
+  static void msg(Oled &oled, const char *t) { ro_cur(oled, 0, 3); oled.print(t); }
 };
+
 
 struct Entry {
   char path[cfg::PATH_LEN];
@@ -1014,7 +1396,7 @@ class FileBrowser {
 
   void draw(Oled &oled, int trim = 0) {  // trim - сколько символов освободить справа в первой строке (индикатор заряда)
     trim0 = trim;
-    if (n == 0) { oled.setCursor(0, 3); oled.print("Нет файлов"); return; }
+    if (n == 0) { ro_cur(oled, 0, 3); oled.print("Нет файлов"); return; }
     const int VIS = cfg::SCREEN_ROWS, MARGIN = 1;
     if (sel < top + MARGIN) top = sel - MARGIN > 0 ? sel - MARGIN : 0;
     if (sel > top + VIS - 1 - MARGIN) top = sel - VIS + 1 + MARGIN;
@@ -1028,14 +1410,14 @@ class FileBrowser {
       else if (idx == sel) marquee(shown, sizeof shown, title, scrollPos, w);
       else u8::copy(shown, sizeof shown, title, 0, w);
       snprintf(line, sizeof line, "%s%s", idx == sel ? "> " : "  ", shown);
-      oled.setCursor(0, row);
+      ro_cur(oled, 0, row);
       if (markMode && isMarked(items[idx].path)) {  // инверсия всей строки
         size_t l = strlen(line);
         for (int k = u8::length(line); k < cfg::CHARS_PER_LINE - (row == 0 ? trim0 : 0) && l + 1 < sizeof line; k++) line[l++] = ' ';
         line[l] = 0;
-        oled.invertText(true);
+        oled.setTextColor(BLACK, WHITE);
         oled.print(line);
-        oled.invertText(false);
+        oled.setTextColor(WHITE);
       } else oled.print(line);
     }
   }
@@ -1299,7 +1681,7 @@ class WebUI {
       {"calbad", true, "Ошибка: нужны три разных показания (у устройства разница от 0,03 В), всё в диапазоне 2,5-4,6 В"},
       {"imgsize", true, "Ошибка: нужно ровно 1024 байта (128x64), проверьте вставленный код"},
       {"wifierr", true, "Ошибка: имя сети 1-32 символа, пароль пустой или 8-63 символа!"},
-      {"aierr", true, "Ошибка: проверьте имя сети (до 32), пароль (до 63), API-ключ и модель"}};
+      {"aierr", true, "Ошибка: проверьте имя сети (до 32), пароль (до 63), API-ключ, модель и эндпоинт (http:// или https://)"}};
     if (!code || !*code) return;
     for (size_t i = 0; i < sizeof MSGS / sizeof MSGS[0]; i++) {
       if (strcmp(MSGS[i].code, code)) continue;
@@ -1847,6 +2229,12 @@ try{var rs=await fetch('/upload_hv',{method:'POST',body:d});location.href=rs.url
           "onclick='var i=document.getElementById(\"ak\"),h=i.type==\"password\";i.type=h?\"text\":\"password\";this.style.opacity=h?1:.5'>&#128065;</button></div>"
           "<label class='hint'>Модель:</label><input type='text' name='model' maxlength='39' value='");
     o.esc(settings.model);
+    o.raw("'><label class='hint'>Свой эндпоинт (полный URL, пусто - ProxyAPI):</label><input type='text' name='endpoint' maxlength='127' placeholder='https://api.openai.com/v1/chat/completions' value='");
+    o.esc(settings.endpoint);
+    o.raw("'><label class='hint'>Голос: эндпоинт распознавания (пусто - от эндпоинта ИИ или ProxyAPI):</label><input type='text' name='stt_endpoint' maxlength='127' placeholder='https://api.proxyapi.ru/v1/audio/transcriptions' value='");
+    o.esc(settings.sttEndpoint);
+    o.raw("'><label class='hint'>Голос: модель (пусто - openai/whisper-large-v3):</label><input type='text' name='stt_model' maxlength='39' value='");
+    o.esc(settings.sttModel);
     o.raw("'><label class='hint'>Список моделей (по одной в строке, до 12):</label><textarea name='models' rows='5' maxlength='480' style='width:100%;box-sizing:border-box;font:inherit'>");
     for (int i = 0; i < settings.nModels; i++) { o.esc(settings.models[i]); o.raw("\n"); }
     o.raw("</textarea><button type='submit'>Сохранить</button><p class='hint'>");
@@ -1930,9 +2318,22 @@ try{var rs=await fetch('/upload_hv',{method:'POST',body:d});location.href=rs.url
     for (size_t i = 0; ok && i < k.length(); i++) ok = (uint8_t)k[i] > 0x20 && (uint8_t)k[i] < 0x7F;
     for (size_t i = 0; ok && i < m.length(); i++) ok = isalnum((uint8_t)m[i]) || strchr("._:/-", m[i]);
     for (size_t i = 0; ok && i < s.length(); i++) ok = (uint8_t)s[i] >= 0x20;
+    String ep = server.arg("endpoint");
+    ep.trim();
+    if (ep.length()) ok = ok && ep.length() <= 127 && (ep.startsWith("http://") || ep.startsWith("https://"));
+    for (size_t i = 0; ok && i < ep.length(); i++) ok = (uint8_t)ep[i] > 0x20 && (uint8_t)ep[i] < 0x7F;
+    String se = server.arg("stt_endpoint"), sm = server.arg("stt_model");
+    se.trim(); sm.trim();
+    if (se.length()) ok = ok && se.length() <= 127 && (se.startsWith("http://") || se.startsWith("https://"));
+    ok = ok && sm.length() <= 39;
+    for (size_t i = 0; ok && i < se.length(); i++) ok = (uint8_t)se[i] > 0x20 && (uint8_t)se[i] < 0x7F;
+    for (size_t i = 0; ok && i < sm.length(); i++) ok = (uint8_t)sm[i] > 0x20 && (uint8_t)sm[i] < 0x7F;
     if (!ok) { redirectSettings("aierr"); return; }
     strlcpy(settings.staSsid, s.c_str(), sizeof settings.staSsid);
     strlcpy(settings.staPass, p.c_str(), sizeof settings.staPass);
+    strlcpy(settings.endpoint, ep.c_str(), sizeof settings.endpoint);
+    strlcpy(settings.sttEndpoint, se.c_str(), sizeof settings.sttEndpoint);
+    strlcpy(settings.sttModel, sm.c_str(), sizeof settings.sttModel);
     if (k.length()) strlcpy(settings.apiKey, k.c_str(), sizeof settings.apiKey);  // пусто - оставить прежний
     strlcpy(settings.model, m.length() ? m.c_str() : "openai/gpt-4o-mini", sizeof settings.model);
     String ml = server.arg("models");
@@ -2074,14 +2475,14 @@ class FlappyBird {
     int off = (int)gnd;
     for (int yy = GY + 2; yy < 64; yy++)
       for (int x = 0; x < 128; x++)
-        if ((((x + off) >> 2) + ((yy - GY) >> 1)) & 1) o.dot(x, yy, 1);
+        if ((((x + off) >> 2) + ((yy - GY) >> 1)) & 1) o.drawPixel(x, yy, 1);
     // птичка
     static const char *const BIRD[BH] = {
       "...#####....", "..#.....##..", ".#......#.#.", ".#......##..",
       ".#.....#####", ".#.....#...#", "..#.....####", "...#####...."};
     int by = (int)y;
     for (int r = 0; r < BH; r++)
-      for (int c = 0; c < BW; c++) o.dot(BX + c, by + r, BIRD[r][c] == '#');
+      for (int c = 0; c < BW; c++) o.drawPixel(BX + c, by + r, BIRD[r][c] == '#');
     static const uint8_t WY[4] = {1, 3, 5, 3};
     int wy = (st == PLAY || st == READY) ? WY[(fr >> 1) & 3] : 5;
     box(o, BX + 3, by + wy, BX + 6, by + wy + 1, OLED_FILL);
@@ -2090,19 +2491,19 @@ class FlappyBird {
       char b[8]; snprintf(b, sizeof b, "%d", score);
       int w = strlen(b) * 12;
       box(o, 0, 0, w + 3, 17, OLED_CLEAR);
-      o.setScale(2); o.setCursorXY(2, 2); o.print(b); o.setScale(1);
+      o.setTextSize(2); o.setCursor(2, 2); o.print(b); o.setTextSize(1);
     }
     char b[24];
     if (st == READY) {
       box(o, 33, 36, 94, 47, OLED_CLEAR);
-      o.setCursorXY(37, 38); o.print("GET READY!");
+      o.setCursor(37, 38); o.print("GET READY!");
     } else if (st == PAUSE) {
       box(o, 41, 28, 86, 40, OLED_CLEAR); box(o, 41, 28, 86, 40, OLED_STROKE);
-      o.setCursorXY(49, 31); o.print("PAUSE");
+      o.setCursor(49, 31); o.print("PAUSE");
     } else if (st == DEAD) {
       box(o, 20, 8 ,105, 53, OLED_CLEAR); box(o, 20, 8, 105, 53, OLED_STROKE);
       auto ctr = [&](int yy, const char *t){
-        o.setCursorXY((128-(int)strlen(t) * 6) / 2, yy);
+        o.setCursor((128-(int)strlen(t) * 6) / 2, yy);
         o.print(t);
       };
       ctr(12, "GAME OVER");
@@ -2125,7 +2526,7 @@ class FlappyBird {
   uint32_t last = 0, deadAt = 0;
   static void box(Oled &o, int x0, int y0, int x1, int y1, uint8_t f) {
     if (x1 < 0 || x0 > 127 || y1 < 0 || y0 > 63 || x1 < x0 || y1 < y0) return;
-    o.rect(x0 < 0 ? 0 : x0, y0 < 0 ? 0 : y0, x1 > 127 ? 127 : x1, y1 > 63 ? 63 : y1, f);
+    ro_rect(o, x0 < 0 ? 0 : x0, y0 < 0 ? 0 : y0, x1 > 127 ? 127 : x1, y1 > 63 ? 63 : y1, f);
   }
 };
 
@@ -2176,7 +2577,7 @@ class Tetris {
 
   // Экран повёрнут влево на 90°: фигуры падают слева направо (к кнопкам), игровое "вправо" - вверх по экрану
   void draw(Oled &oled) const {
-    oled.rect(X0 - 2, Y0 - 2, X0 + H * CELL, Y0 + W * CELL, OLED_STROKE);
+    ro_rect(oled, X0 - 2, Y0 - 2, X0 + H * CELL, Y0 + W * CELL, OLED_STROKE);
     for (int v = 0; v < H; v++)
       for (int u = 0; u < W; u++)
         if (rows[v] & (1u << u)) cell(oled, u, v);
@@ -2260,8 +2661,8 @@ class Tetris {
   // кубик 5x5 с зазором в 1 px и квадратным вырезом по центру; u - столбец поля, v - ряд (сверху вниз)
   static void cell(Oled &o, int u, int v) {
     int sx = X0 + v * CELL, sy = Y0 + (W - 1 - u) * CELL;
-    o.rect(sx, sy, sx + 4, sy + 4, OLED_FILL);
-    o.rect(sx + 1, sy + 1, sx + 3, sy + 3, OLED_CLEAR);  // квадратный вырез 3x3
+    ro_rect(o, sx, sy, sx + 4, sy + 4, OLED_FILL);
+    ro_rect(o, sx + 1, sy + 1, sx + 3, sy + 3, OLED_CLEAR);  // квадратный вырез 3x3
   }
 
   // Конец игры: рамка со счётом, цифры повёрнуты так же, как поле (3x5 пикселей, масштаб 2)
@@ -2273,14 +2674,14 @@ class Tetris {
     int n = (int)strlen(b), S = 2;
     int len = (4 * n - 1) * S;                 // длина строки цифр (вдоль экрана снизу вверх)
     int x0 = 64 - 5 * S / 2, yBottom = 32 + len / 2;
-    oled.rect(x0 - 4, 32 - len / 2 - 4, x0 + 5 * S + 3, yBottom + 3, OLED_CLEAR);
-    oled.rect(x0 - 4, 32 - len / 2 - 4, x0 + 5 * S + 3, yBottom + 3, OLED_STROKE);
+    ro_rect(oled, x0 - 4, 32 - len / 2 - 4, x0 + 5 * S + 3, yBottom + 3, OLED_CLEAR);
+    ro_rect(oled, x0 - 4, 32 - len / 2 - 4, x0 + 5 * S + 3, yBottom + 3, OLED_STROKE);
     for (int d = 0; d < n; d++)
       for (int gv = 0; gv < 5; gv++)
         for (int gu = 0; gu < 3; gu++)
           if (DIG[b[d] - '0'][gv] & (4 >> gu)) {
             int sx = x0 + gv * S, sy = yBottom - (d * 4 + gu + 1) * S;
-            oled.rect(sx, sy, sx + S - 1, sy + S - 1, OLED_FILL);
+            ro_rect(oled, sx, sy, sx + S - 1, sy + S - 1, OLED_FILL);
           }
   }
 };
@@ -2335,16 +2736,16 @@ class Mario {
       for (int r = 0; r < ROWS; r++) if (map[c][r]) spr(o, c * T - cam, OY + r * T, TL[map[c][r]], 5, false);
     int px = FLAGX * T - cam;
     if (px > -8 && px < 128) {
-      o.rect(px, OY + T, px, OY + (G - 1) * T - 1, OLED_FILL);
+      ro_rect(o, px, OY + T, px, OY + (G - 1) * T - 1, OLED_FILL);
       int fy = OY + (int)(flagY * T);
-      for (int k = 0; k < 5; k++) o.rect(px - 5 + k, fy + k, px - 1, fy + k, OLED_FILL);
+      for (int k = 0; k < 5; k++) ro_rect(o, px - 5 + k, fy + k, px - 1, fy + k, OLED_FILL);
     }
     int cx = 202 * T - cam;
     if (cx > -30 && cx < 128) {
-      o.rect(cx, OY + 6 * T, cx + 5 * T - 1, OY + G * T - 1, OLED_STROKE);
-      o.rect(cx + 2 * T, OY + 8 * T, cx + 3 * T - 1, OY + G * T - 1, OLED_STROKE);
-      o.rect(cx, OY + 5 * T + 2, cx + 1, OY + 6 * T, OLED_FILL);
-      o.rect(cx + 5 * T - 2, OY + 5 * T + 2, cx + 5 * T - 1, OY + 6 * T, OLED_FILL);
+      ro_rect(o, cx, OY + 6 * T, cx + 5 * T - 1, OY + G * T - 1, OLED_STROKE);
+      ro_rect(o, cx + 2 * T, OY + 8 * T, cx + 3 * T - 1, OY + G * T - 1, OLED_STROKE);
+      ro_rect(o, cx, OY + 5 * T + 2, cx + 1, OY + 6 * T, OLED_FILL);
+      ro_rect(o, cx + 5 * T - 2, OY + 5 * T + 2, cx + 5 * T - 1, OY + 6 * T, OLED_FILL);
     }
     for (const auto &e : en) if (e.al && e.on) {
       int sx = (int)((e.x - 0.5f) * T) - cam, sy = OY + (int)(e.y * T + 0.5f);
@@ -2353,7 +2754,7 @@ class Mario {
       else if (e.type == 2) spr(o, sx, sy - 3, SH, 3, false);
       else spr(o, sx, sy - 5, MU, 5, false);
     }
-    for (const auto &f : fx) if (f.t) { int a = (int)(f.x * T) - cam, b = OY + (int)(f.y * T); o.rect(a - 1, b - 1, a + 1, b + 1, OLED_STROKE); }
+    for (const auto &f : fx) if (f.t) { int a = (int)(f.x * T) - cam, b = OY + (int)(f.y * T); ro_rect(o, a - 1, b - 1, a + 1, b + 1, OLED_STROKE); }
     if (st != WIN && !(inv && (frame & 2))) {
       uint8_t m[10]; int n = big ? 10 : 5;
       memcpy(m, big ? MB : MS, n);
@@ -2361,13 +2762,13 @@ class Mario {
       spr(o, (int)((x - 0.5f) * T) - cam, OY + (int)(y * T + 0.5f) - n, m, n, !face);
     }
     num(o, 0, score, 6);
-    o.rect(30, 1, 32, 3, OLED_STROKE); num(o, 36, coins, 2);
-    o.dot(60, 1, 1); o.dot(62, 1, 1); o.dot(61, 2, 1); o.dot(60, 3, 1); o.dot(62, 3, 1); num(o, 65, lives, 1);
+    ro_rect(o, 30, 1, 32, 3, OLED_STROKE); num(o, 36, coins, 2);
+    o.drawPixel(60, 1, 1); o.drawPixel(62, 1, 1); o.drawPixel(61, 2, 1); o.drawPixel(60, 3, 1); o.drawPixel(62, 3, 1); num(o, 65, lives, 1);
     num(o, 108, timeLeft, 3);
     if (st == OVER || st == WIN) {
-      o.rect(22, 20, 105, 43, OLED_CLEAR); o.rect(22, 20, 105, 43, OLED_STROKE);
-      o.setCursor(st == OVER ? 40 : 28, 3); o.print(st == OVER ? "GAME OVER" : "COURSE CLEAR");
-      o.setCursor(46, 4); o.print(score);
+      ro_rect(o, 22, 20, 105, 43, OLED_CLEAR); ro_rect(o, 22, 20, 105, 43, OLED_STROKE);
+      ro_cur(o, st == OVER ? 40 : 28, 3); o.print(st == OVER ? "GAME OVER" : "COURSE CLEAR");
+      ro_cur(o, 46, 4); o.print(score);
     }
   }
 
@@ -2401,14 +2802,14 @@ class Mario {
     for (int j = 0; j < n; j++) for (int i = 0; i < 5; i++)
       if (rw[j] & (1 << (flip ? i : 4 - i))) {
         int a = sx + i, b = sy + j;
-        if (a >= 0 && a < 128 && b >= 0 && b < 64) o.dot(a, b, 1);
+        if (a >= 0 && a < 128 && b >= 0 && b < 64) o.drawPixel(a, b, 1);
       }
   }
   static void num(Oled &o, int x0, int v, int n) {
     if (v < 0) v = 0;
     for (int i = n - 1; i >= 0; i--, v /= 10)
       for (int gv = 0; gv < 5; gv++) for (int gu = 0; gu < 3; gu++)
-        if (mspr::DG[v % 10][gv] & (4 >> gu)) o.dot(x0 + i * 4 + gu, gv, 1);
+        if (mspr::DG[v % 10][gv] & (4 >> gu)) o.drawPixel(x0 + i * 4 + gu, gv, 1);
   }
 
   void load() {
@@ -2624,6 +3025,17 @@ const char *const KR[3][3][12] = {
   {{"q","w","e","r","t","y","u","i","o","p","-",nullptr}, {"a","s","d","f","g","h","j","k","l","'",":",nullptr}, {"z","x","c","v","b","n","m","!","(",")",nullptr}},
   {{"1","2","3","4","5","6","7","8","9","0","%",nullptr}, {".",",","?","!",":",";","-","(",")","\"","'",nullptr}, {"+","=","/","*","@","#","$","&","_","<",">",nullptr}}};
 const char *const ML[3] = {"РУС", "ENG", "123"};
+// Математическая клавиатура (ввод уравнений): без русской раскладки, вместо лишних знаков - √ π ^ | и функции.
+// Для каждой клавиши: подпись, что вставляется в текст, ширина в пикселях. Строка заканчивается пустым элементом.
+struct MKey { const char *l, *i; uint8_t w; };
+const char *const MM[2] = {"123", "ФУН"};
+const MKey KM[2][3][12] = {
+  {{{"1", "1", 10}, {"2", "2", 10}, {"3", "3", 10}, {"4", "4", 10}, {"5", "5", 10}, {"6", "6", 10}, {"7", "7", 10}, {"8", "8", 10}, {"9", "9", 10}, {"0", "0", 10}, {".", ".", 10}},
+   {{"+", "+", 10}, {"-", "-", 10}, {"*", "*", 10}, {"/", "/", 10}, {"^", "^", 10}, {"(", "(", 10}, {")", ")", 10}, {"=", "=", 10}, {"x", "x", 10}, {"π", "π", 10}, {"√", "√(", 10}},
+   {{"|", "|", 10}, {"e", "e", 10}, {"²", "²", 10}, {"³", "³", 10}, {"<", "<", 10}, {">", ">", 10}, {"≤", "≤", 10}, {"≥", "≥", 10}, {"y", "y", 10}, {";", ";", 10}, {",", ",", 10}}},
+  {{{"sin", "sin(", 30}, {"cos", "cos(", 30}, {"tg", "tg(", 30}, {"ctg", "ctg(", 30}},
+   {{"ln", "ln(", 30}, {"lg", "lg(", 30}, {"log", "log_", 30}, {"e^", "e^", 30}},
+   {{"asin", "arcsin(", 30}, {"acos", "arccos(", 30}, {"atg", "arctg(", 30}, {"actg", "arcctg(", 30}}}};
 const uint8_t I_SHIFT[5] = {0x08, 0x1C, 0x2A, 0x08, 0x08};
 const uint8_t I_BKSP[5] = {0x10, 0x30, 0x7F, 0x30, 0x10};
 const uint8_t I_ENTER[5] = {0x02, 0x02, 0x22, 0x7E, 0x20};
@@ -2631,13 +3043,21 @@ const uint8_t I_ENTER[5] = {0x02, 0x02, 0x22, 0x7E, 0x20};
 
 class AiKeyboard {
  public:
-  enum Res { NONE, REDRAW, SEND, PRESET };
+  enum Res { NONE, REDRAW, SEND, PRESET, VOICE };
   // чат ИИ: русская раскладка, авто-заглавные, пустой текст не отправляется
-  void open() { limit = cfg::AI_Q_BYTES; allowEmpty = false; autoCap = true; presets = true; hint = ""; mode = 0; row = 0; inKey = false; memset(mem, 0, sizeof mem); build(); }
+  void open() { math = false; limit = cfg::AI_Q_BYTES; allowEmpty = false; autoCap = true; presets = true; hint = ""; mode = 0; row = 0; inKey = false; memset(mem, 0, sizeof mem); build(); }
   // ввод для настроек (имя сети, пароль, модель): латиница, без авто-заглавных, готовый текст можно править
   void edit(const char *init, int lim, const char *h) {
-    limit = lim; allowEmpty = true; autoCap = false; presets = false; hint = h;
+    math = false; limit = lim; allowEmpty = true; autoCap = false; presets = false; hint = h;
     mode = 1; row = 0; inKey = false; memset(mem, 0, sizeof mem);
+    strlcpy(text, init, sizeof text);
+    shift = false; cap = false;
+    build();
+  }
+  // ввод уравнений: математическая клавиатура (цифры и знаки, √ π ^ |, функции sin cos tg ln log ...), без русской раскладки
+  void editMath(const char *init, int lim, const char *h) {
+    math = true; limit = lim; allowEmpty = true; autoCap = false; presets = false; hint = h;
+    mode = 0; row = 0; inKey = false; memset(mem, 0, sizeof mem);
     strlcpy(text, init, sizeof text);
     shift = false; cap = false;
     build();
@@ -2649,6 +3069,14 @@ class AiKeyboard {
     snprintf(t, sizeof t, "%s: %s", p, text);
     if (strlen(t) > (size_t)limit) return;
     strlcpy(text, t, sizeof text);
+    shift = false; cap = false;
+  }
+  void appendText(const char *t) {  // голосовой ввод: текст добавляется в конец, прежний остаётся
+    while (*t == ' ') t++;
+    if (text[0] && text[strlen(text) - 1] != ' ') append(" ");
+    size_t l = strlen(text), k = strlen(t), room = limit > (int)l ? limit - l : 0;
+    if (k > room) { k = room; while (k && u8::isCont((uint8_t)t[k])) k--; }
+    memcpy(text + l, t, k); text[l + k] = 0;
     shift = false; cap = false;
   }
   const char *query() const { return text; }
@@ -2684,30 +3112,30 @@ class AiKeyboard {
     char b[96];
     for (int i = 0; i < 3 && r0 + i < tr; i++) {
       u8::copy(b, sizeof b, text, (r0 + i) * 21, 21);
-      o.setCursor(0, i);
+      ro_cur(o, 0, i);
       o.print(b);
     }
-    if (!len && hint[0]) { o.setCursor(0, 0); o.print(hint); }  // подсказка, пока текст пуст
-    if (blink) { int cx = (len % 21) * 6, cy = (len / 21 - r0) * 8 + 7; o.rect(cx, cy, cx + 4, cy, OLED_FILL); }
-    o.rect(0, 28, 127, 28, OLED_FILL);
+    if (!len && hint[0]) { ro_cur(o, 0, 0); o.print(hint); }  // подсказка, пока текст пуст
+    if (blink) { int cx = (len % 21) * 6, cy = (len / 21 - r0) * 8 + 7; ro_rect(o, cx, cy, cx + 4, cy, OLED_FILL); }
+    ro_rect(o, 0, 28, 127, 28, OLED_FILL);
     for (int r = 0; r < 4; r++) {
       int ry = 32 + r * 8;  // страницы 4..7, нижний ряд ровно у края экрана
       for (int i = 0; i < n[r]; i++) drawKey(o, keys[r][i], ry, inKey && r == row && i == col);
       if (!inKey && r == row) {  // выбранная строка: маркеры по краям
-        o.rect(0, ry, 1, ry + 7, OLED_FILL);
-        o.rect(126, ry, 127, ry + 7, OLED_FILL);
+        ro_rect(o, 0, ry, 1, ry + 7, OLED_FILL);
+        ro_rect(o, 126, ry, 127, ry + 7, OLED_FILL);
       }
     }
   }
 
  private:
-  enum { K_CH, K_MODE, K_SHIFT, K_SPACE, K_BKSP, K_ENTER, K_PRESET };
-  struct K { uint8_t act; const char *s; uint8_t x, w; };
+  enum { K_CH, K_MODE, K_SHIFT, K_SPACE, K_BKSP, K_ENTER, K_PRESET, K_CLEAR, K_MIC };
+  struct K { uint8_t act; const char *s; uint8_t x, w; const char *ins = nullptr; };  // ins - что вставлять (если отличается от подписи)
   K keys[4][12];
   uint8_t n[4] = {0, 0, 0, 0}, mem[4] = {0, 0, 0, 0};
   char text[cfg::AI_Q_BYTES + 1] = {0};
   int mode = 0, row = 0, col = 0;
-  bool inKey = false, shift = true, cap = false, blink = false, allowEmpty = false, autoCap = true, presets = true;
+  bool inKey = false, shift = true, cap = false, blink = false, allowEmpty = false, autoCap = true, presets = true, math = false;
   int limit = cfg::AI_Q_BYTES;
   const char *hint = "";
 
@@ -2724,16 +3152,29 @@ class AiKeyboard {
     else strlcpy(d, s, 4);
   }
   void build() {
+    if (math) {  // математическая клавиатура: две страницы, ширина клавиш разная
+      for (int r = 0; r < 3; r++) {
+        n[r] = 0;
+        int x = 3;
+        for (int i = 0; akb::KM[mode][r][i].l; i++) { const akb::MKey &m = akb::KM[mode][r][i]; keys[r][i] = {K_CH, m.l, (uint8_t)x, m.w, m.i}; x += m.w + 1; n[r]++; }
+      }
+      struct MC { uint8_t act; const char *s; uint8_t w; };
+      static const MC MB[] = {{K_MODE, "", 23}, {K_CLEAR, "C", 15}, {K_BKSP, "", 24}, {K_ENTER, "", 36}};
+      n[3] = 4;
+      int x = 4;
+      for (int i = 0; i < 4; i++) { keys[3][i] = {MB[i].act, MB[i].s, (uint8_t)x, MB[i].w}; x += MB[i].w + 1; }
+      return;
+    }
     for (int r = 0; r < 3; r++) {
       n[r] = 0;
       for (int i = 0; akb::KR[mode][r][i]; i++) { keys[r][i] = {K_CH, akb::KR[mode][r][i], (uint8_t)(3 + i * 11), 10}; n[r]++; }
     }
     struct C { uint8_t act; const char *s; uint8_t w; };
-    static const C L[] = {{K_MODE, "", 21}, {K_SHIFT, "", 11}, {K_SPACE, "", 22}, {K_CH, ".", 9}, {K_CH, ",", 9}, {K_CH, "?", 9}, {K_BKSP, "", 15}, {K_ENTER, "", 17}};
-    static const C LP[] = {{K_MODE, "", 21}, {K_SHIFT, "", 11}, {K_SPACE, "", 13}, {K_CH, ".", 9}, {K_CH, ",", 9}, {K_CH, "?", 9}, {K_PRESET, "", 9}, {K_BKSP, "", 15}, {K_ENTER, "", 17}};  // в чате есть клавиша заготовок
+    static const C L[] = {{K_MODE, "", 21}, {K_SHIFT, "", 11}, {K_SPACE, "", 31}, {K_CH, ",", 9}, {K_CH, "?", 9}, {K_BKSP, "", 15}, {K_ENTER, "", 17}};
+    static const C LP[] = {{K_MODE, "", 21}, {K_SHIFT, "", 11}, {K_SPACE, "", 18}, {K_CH, ",", 9}, {K_CH, "?", 9}, {K_PRESET, "", 9}, {K_MIC, "", 9}, {K_BKSP, "", 13}, {K_ENTER, "", 13}};  // в чате есть клавиши заготовок и микрофона
     static const C S[] = {{K_MODE, "", 21}, {K_SPACE, "", 68}, {K_BKSP, "", 30}};  // в символах кнопки "ввод" нет
     const C *c = mode == 2 ? S : presets ? LP : L;
-    n[3] = mode == 2 ? 3 : presets ? 9 : 8;
+    n[3] = mode == 2 ? 3 : presets ? 9 : 7;
     int x = 4;
     for (int i = 0; i < n[3]; i++) { keys[3][i] = {c[i].act, c[i].s, (uint8_t)x, c[i].w}; x += c[i].w + 1; }
   }
@@ -2744,6 +3185,7 @@ class AiKeyboard {
   Res act(const K &k) {
     switch (k.act) {
       case K_CH: {
+        if (k.ins) { append(k.ins); break; }  // математическая клавиатура: вставляем как есть
         bool letter = isLetter(k.s);
         char t[4];
         if (shift && letter) upper(t, k.s); else strlcpy(t, k.s, 4);
@@ -2754,7 +3196,8 @@ class AiKeyboard {
       }
       case K_SPACE: append(" "); if (cap) { shift = true; cap = false; } break;
       case K_SHIFT: shift = !shift; break;
-      case K_MODE: mode = (mode + 1) % 3; row = 0; memset(mem, 0, sizeof mem); build(); break;
+      case K_MODE: mode = (mode + 1) % (math ? 2 : 3); row = 0; memset(mem, 0, sizeof mem); build(); break;
+      case K_CLEAR: text[0] = 0; break;
       case K_BKSP: {
         size_t l = strlen(text);
         if (l) { do l--; while (l && u8::isCont((uint8_t)text[l])); text[l] = 0; }
@@ -2762,6 +3205,7 @@ class AiKeyboard {
         break;
       }
       case K_PRESET: return PRESET;
+      case K_MIC: return VOICE;
       case K_ENTER:
         if (allowEmpty) return SEND;
         for (const char *p = text; *p; p++) if (*p != ' ') return SEND;
@@ -2772,31 +3216,33 @@ class AiKeyboard {
   void drawKey(Oled &o, const K &k, int ry, bool sel) const {
     int x = k.x, w = k.w, ix = x + (w - 7) / 2, col2 = sel ? OLED_CLEAR : OLED_FILL;
     if (sel) {  // плашка со срезанными углами
-      o.rect(x + 1, ry, x + w - 2, ry + 7, OLED_FILL);
-      o.rect(x, ry + 1, x + w - 1, ry + 6, OLED_FILL);
-    } else if (k.act == K_SHIFT && shift) o.rect(x + 1, ry + 7, x + w - 2, ry + 7, OLED_FILL);  // регистр включён - подчёркивание
+      ro_rect(o, x + 1, ry, x + w - 2, ry + 7, OLED_FILL);
+      ro_rect(o, x, ry + 1, x + w - 1, ry + 6, OLED_FILL);
+    } else if (k.act == K_SHIFT && shift) ro_rect(o, x + 1, ry + 7, x + w - 2, ry + 7, OLED_FILL);  // регистр включён - подчёркивание
     static const uint8_t STAR[5] = {0x08, 0x1C, 0x7F, 0x3E, 0x22};
     const uint8_t *ic = nullptr;
     char t[4];
     const char *s = nullptr;
     switch (k.act) {
-      case K_CH: upper(t, k.s); s = t; break;
-      case K_MODE: s = akb::ML[mode]; break;
+      case K_CH: if (k.ins) s = k.s; else { upper(t, k.s); s = t; } break;
+      case K_CLEAR: s = k.s; break;
+      case K_MODE: s = math ? akb::MM[mode] : akb::ML[mode]; break;
       case K_SHIFT: ic = akb::I_SHIFT; break;
       case K_BKSP: ic = akb::I_BKSP; break;
       case K_ENTER: ic = akb::I_ENTER; break;
       case K_PRESET: ic = STAR; break;
+      case K_MIC: { static const uint8_t MIC[5] = {0x1C, 0x1C, 0x5D, 0x3E, 0x08}; ic = MIC; break; }
       case K_SPACE:
-        o.rect(x + 4, ry + 5, x + w - 5, ry + 5, col2);
-        o.dot(x + 4, ry + 4, col2); o.dot(x + w - 5, ry + 4, col2);
+        ro_rect(o, x + 4, ry + 5, x + w - 5, ry + 5, col2);
+        o.drawPixel(x + 4, ry + 4, col2); o.drawPixel(x + w - 5, ry + 4, col2);
         break;
     }
-    if (ic) for (int r = 0; r < 5; r++) for (int c = 0; c < 7; c++) if (ic[r] & (0x40 >> c)) o.dot(ix + c, ry + 1 + r, col2);
+    if (ic) for (int r = 0; r < 5; r++) for (int c = 0; c < 7; c++) if (ic[r] & (0x40 >> c)) o.drawPixel(ix + c, ry + 1 + r, col2);
     if (s) {
-      if (sel) o.invertText(true);
-      o.setCursor(x + (w - 6 * u8::length(s)) / 2, ry / 8);
+      if (sel) o.setTextColor(BLACK, WHITE);
+      ro_cur(o, x + (w - 6 * u8::length(s)) / 2, ry / 8);
       o.print(s);
-      if (sel) o.invertText(false);
+      if (sel) o.setTextColor(WHITE);
     }
   }
 };
@@ -2832,12 +3278,12 @@ class VideoPlayer {
     return true;
   }
   void draw(Oled &o) const {
-    o.drawBitmap(0, 0, cur, 128, 64);
+    memcpy(o.buffer(), cur, cfg::IMG_BYTES);  // кадр уже в формате страниц SSD1306
     if (showBar || paused) {  // полоса прогресса по нижней строке
-      o.rect(0, 62, 127, 63, OLED_CLEAR);
-      o.rect(0, 63, (int)((127UL * idx) / total), 63, OLED_FILL);
+      ro_rect(o, 0, 62, 127, 63, OLED_CLEAR);
+      ro_rect(o, 0, 63, (int)((127UL * idx) / total), 63, OLED_FILL);
     }
-    if (paused) { o.rect(2, 2, 13, 13, OLED_CLEAR); o.rect(5, 4, 6, 11, OLED_FILL); o.rect(9, 4, 10, 11, OLED_FILL); }  // значок паузы
+    if (paused) { ro_rect(o, 2, 2, 13, 13, OLED_CLEAR); ro_rect(o, 5, 4, 6, 11, OLED_FILL); ro_rect(o, 9, 4, 10, 11, OLED_FILL); }  // значок паузы
   }
 
  private:
@@ -2863,17 +3309,1498 @@ class VideoPlayer {
   }
 };
 
+// ---- Математика: решение уравнений (ОГЭ №20, ЕГЭ). Дробно-рациональные, квадратные, биквадратные, кубические и т.п. - точно (ОДЗ, дроби, корни);
+// всё остальное (корни, модули, логарифмы, показательные, тригонометрия) - численно с узнаванием точного вида. Ответ - формулы для читалки.
+namespace eq {
+typedef long long ll;
+static bool bad;  // переполнение или слишком сложно
+struct Fr { int32_t n, d; };  // дробь n/d, d > 0
+static ll gcdl(ll a, ll b) { unsigned long long x = a < 0 ? 0ULL - (unsigned long long)a : (unsigned long long)a, y = b < 0 ? 0ULL - (unsigned long long)b : (unsigned long long)b; while (y) { const unsigned long long t = x % y; x = y; y = t; } return (ll)x; }
+static Fr mk(ll n, ll d) {
+  if (d < 0) { n = -n; d = -d; }
+  const ll g = gcdl(n, d);
+  if (g > 1) { n /= g; d /= g; }
+  if (!d || n > 2147483647LL || n < -2147483647LL || d > 2147483647LL) { bad = true; return {0, 1}; }
+  return {(int32_t)n, (int32_t)d};
+}
+static Fr fadd(Fr a, Fr b) { return mk((ll)a.n * b.d + (ll)b.n * a.d, (ll)a.d * b.d); }
+static Fr fmul(Fr a, Fr b) { return mk((ll)a.n * b.n, (ll)a.d * b.d); }
+static Fr fdiv(Fr a, Fr b) { return mk((ll)a.n * b.d, (ll)a.d * b.n); }
+static Fr fneg(Fr a) { return {-a.n, a.d}; }
+static double fv(Fr a) { return (double)a.n / a.d; }
+static void pf(String &o, const char *f, ...) { char b[112]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); o += b; }
+static void fr(String &o, Fr f) {  // дробь как есть (неправильная тоже): \frac{3}{2}
+  if (f.d == 1) pf(o, "%d", (int)f.n); else pf(o, "%s\\frac{%d}{%d}", f.n < 0 ? "-" : "", (int)(f.n < 0 ? -f.n : f.n), (int)f.d);
+}
+static void dec(String &o, double v) {  // \approx 1.5
+  char b[28]; snprintf(b, sizeof b, "%.4f", v);
+  char *e = b + strlen(b);
+  while (e[-1] == '0') *--e = 0;
+  if (e[-1] == '.') *--e = 0;
+  o += "\\approx "; o += strcmp(b, "-0") ? b : "0";
+}
+
+// ===== многочлены с рациональными коэффициентами =====
+static const int MD = 6;
+struct P { Fr c[MD + 1]; int n; };  // n - степень, -1: ноль
+static P pz() { P p; for (auto &x : p.c) x = {0, 1}; p.n = -1; return p; }
+static P pk(Fr k) { P p = pz(); if (k.n) { p.c[0] = k; p.n = 0; } return p; }
+static P px() { P p = pz(); p.c[1] = {1, 1}; p.n = 1; return p; }
+static void ptrim(P &p) { while (p.n >= 0 && !p.c[p.n].n) p.n--; }
+static P padd(const P &a, const P &b) {
+  P r = pz(); const int m = a.n > b.n ? a.n : b.n;
+  for (int i = 0; i <= m; i++) r.c[i] = fadd(i <= a.n ? a.c[i] : Fr{0, 1}, i <= b.n ? b.c[i] : Fr{0, 1});
+  r.n = m; ptrim(r); return r;
+}
+static P pneg(P a) { for (int i = 0; i <= a.n; i++) a.c[i] = fneg(a.c[i]); return a; }
+static P pmul(const P &a, const P &b) {
+  P r = pz();
+  if (a.n < 0 || b.n < 0) return r;
+  if (a.n + b.n > MD) { bad = true; return r; }
+  for (int i = 0; i <= a.n; i++) for (int j = 0; j <= b.n; j++) r.c[i + j] = fadd(r.c[i + j], fmul(a.c[i], b.c[j]));
+  r.n = a.n + b.n; ptrim(r); return r;
+}
+static void pdivmod(P a, const P &b, P &q, P &r) {  // a = q*b + r
+  q = pz();
+  if (b.n < 0) { bad = true; r = a; return; }
+  while (a.n >= b.n && a.n >= 0 && !bad) {
+    const Fr k = fdiv(a.c[a.n], b.c[b.n]); const int s = a.n - b.n;
+    q.c[s] = k; if (s > q.n) q.n = s;
+    for (int i = 0; i <= b.n; i++) a.c[i + s] = fadd(a.c[i + s], fneg(fmul(k, b.c[i])));
+    a.c[a.n] = {0, 1}; ptrim(a);
+  }
+  r = a;
+}
+static P pmonic(P a) { if (a.n < 0) return a; const Fr l = a.c[a.n]; for (int i = 0; i <= a.n; i++) a.c[i] = fdiv(a.c[i], l); return a; }
+static P pgcd(P a, P b) { while (b.n >= 0 && !bad) { P q, r; pdivmod(a, b, q, r); a = b; b = r; } return pmonic(a); }
+static double pev(const P &p, double x, double *sc = nullptr) {
+  double s = 0, m = 0;
+  for (int i = p.n; i >= 0; i--) { s = s * x + fv(p.c[i]); m = m * fabs(x) + fabs(fv(p.c[i])); }
+  if (sc) *sc = m;
+  return s;
+}
+
+// ===== рациональные функции n/d =====
+struct RF { P n, d; };
+static RF rk(Fr k) { return {pk(k), pk({1, 1})}; }
+static void rred(RF &r) {
+  if (r.n.n < 0) { r.d = pk({1, 1}); return; }
+  if (r.d.n < 0) { bad = true; return; }
+  const P g = pgcd(r.n, r.d);
+  P q, rem;
+  if (g.n > 0) { pdivmod(r.n, g, q, rem); r.n = q; pdivmod(r.d, g, q, rem); r.d = q; }
+  const Fr l = r.d.c[r.d.n];
+  if (l.n != 1 || l.d != 1) { for (int i = 0; i <= r.n.n; i++) r.n.c[i] = fdiv(r.n.c[i], l); for (int i = 0; i <= r.d.n; i++) r.d.c[i] = fdiv(r.d.c[i], l); }
+}
+static RF radd(const RF &a, const RF &b) { RF r = {padd(pmul(a.n, b.d), pmul(b.n, a.d)), pmul(a.d, b.d)}; rred(r); return r; }
+static RF rmul(const RF &a, const RF &b) { RF r = {pmul(a.n, b.n), pmul(a.d, b.d)}; rred(r); return r; }
+static RF rdiv(const RF &a, const RF &b) { RF r = {pmul(a.n, b.d), pmul(a.d, b.n)}; rred(r); return r; }
+
+// ===== разбор выражения =====
+enum { T_NUM, T_X, T_Y, T_PI, T_E, T_ADD, T_MUL, T_DIV, T_POW, T_NEG, T_F };
+enum { F_SQRT, F_ABS, F_SIN, F_COS, F_TG, F_CTG, F_LN, F_LOG, F_ASIN, F_ACOS, F_ATG, F_ACTG };
+struct Nd { uint8_t t, f; int16_t a, b; Fr v; };
+static const int NMAX = 120;
+static Nd pool[NMAX];
+static int np;
+static const char *ps, *perr;
+static int absD;
+struct Cond { int l, r; uint8_t op; };  // условие l (op) r; op: 0 =, 1 <, 2 >, 3 <=, 4 >=, 5 !=
+static Cond cd[3];
+static int ncd;
+static int nn(uint8_t t, int a = -1, int b = -1) {
+  if (np >= NMAX) { perr = "Слишком длинное выражение"; return 0; }
+  pool[np] = {t, 0, (int16_t)a, (int16_t)b, {0, 1}};
+  return np++;
+}
+static int nnum(Fr v) { const int i = nn(T_NUM); pool[i].v = v; return i; }
+static int nf(uint8_t f, int a, int b = -1) { const int i = nn(T_F, a, b); pool[i].f = f; return i; }
+static bool u2(const char *p, uint8_t a, uint8_t b) { return (uint8_t)p[0] == a && (uint8_t)p[1] == b; }
+static bool u3(const char *p, uint8_t a, uint8_t b, uint8_t c) { return u2(p, a, b) && (uint8_t)p[2] == c; }
+static bool isY(const char *p) { return *p == 'y' || *p == 'Y'; }
+static bool isX(const char *p) { return *p == 'x' || *p == 'X' || u2(p, 0xD1, 0x85) || u2(p, 0xD0, 0xA5); }
+static bool isPi(const char *p) { return u2(p, 0xCF, 0x80); }
+static bool isSqrt(const char *p) { return u3(p, 0xE2, 0x88, 0x9A); }
+static bool isMinus(const char *p) { return *p == '-' || u3(p, 0xE2, 0x88, 0x92); }
+static void skp() { while (*ps == ' ') ps++; }
+static int pExpr();
+static bool dig(char c) { return c >= '0' && c <= '9'; }
+
+static int pNumber() {  // 12, 3.5, 3,5
+  ll n = 0, d = 1; int dg = 0; bool dot = false;
+  for (;; ps++) {
+    if (dig(*ps)) { if (++dg > 9) { perr = "Слишком длинное число"; return 0; } n = n * 10 + (*ps - '0'); if (dot) d *= 10; }
+    else if ((*ps == '.' || *ps == ',') && !dot) dot = true;
+    else break;
+  }
+  if (!dg) { perr = "Не понял число"; return 0; }
+  return nnum(mk(n, d));
+}
+static int pParen() {
+  ps++;
+  const int r = pExpr();
+  skp();
+  if (*ps == ')') ps++; else perr = "Нужна закрывающая )";
+  return r;
+}
+static int pArg() {  // аргумент функции: (...) или 2x, x, π (без скобок)
+  skp();
+  if (*ps == '(') return pParen();
+  int r = -1;
+  for (;;) {
+    int f;
+    if (dig(*ps) || *ps == '.') f = pNumber();
+    else if (isX(ps)) { ps += (uint8_t)*ps >= 0x80 ? 2 : 1; f = nn(T_X); }
+    else if (isY(ps)) { ps++; f = nn(T_Y); }
+    else if (isPi(ps)) { ps += 2; f = nn(T_PI); }
+    else if (*ps == 'e' && !isalpha((uint8_t)ps[1])) { ps++; f = nn(T_E); }
+    else break;
+    r = r < 0 ? f : nn(T_MUL, r, f);
+  }
+  if (r < 0) { perr = "Нужен аргумент функции"; return 0; }
+  return r;
+}
+static int pPrim() {
+  skp();
+  const char *p = ps;
+  if (dig(*p) || *p == '.' || *p == ',') return pNumber();
+  if (*p == '(') return pParen();
+  if (*p == '|') {
+    ps++; absD++;
+    const int r = pExpr();
+    skp();
+    if (*ps == '|') ps++; else perr = "Нужна закрывающая |";
+    absD--;
+    return nf(F_ABS, r);
+  }
+  if (isX(p)) {
+    ps += (uint8_t)*p >= 0x80 ? 2 : 1;
+    const int r = nn(T_X);
+    if (dig(*ps)) { const int e = pNumber(); return nn(T_POW, r, e); }  // x2 = x^2
+    return r;
+  }
+  if (isY(p)) { ps++; const int r = nn(T_Y); if (dig(*ps)) { const int e = pNumber(); return nn(T_POW, r, e); } return r; }
+  if (isPi(p)) { ps += 2; return nn(T_PI); }
+  if (isSqrt(p)) { ps += 3; return nf(F_SQRT, pArg()); }
+  static const struct { const char *n; uint8_t f; } FN[] = {{"arcsin", F_ASIN}, {"arccos", F_ACOS}, {"arcctg", F_ACTG}, {"arctg", F_ATG}, {"arctan", F_ATG},
+    {"sqrt", F_SQRT}, {"abs", F_ABS}, {"sin", F_SIN}, {"cos", F_COS}, {"tan", F_TG}, {"tg", F_TG}, {"ctg", F_CTG}, {"cot", F_CTG},
+    {"ln", F_LN}, {"lg", F_LOG}, {"log", F_LOG}, {"exp", 99}};
+  for (const auto &f : FN) {
+    const size_t l = strlen(f.n);
+    if (strncmp(p, f.n, l)) continue;
+    ps += l;
+    int base = -1;
+    if (!strcmp(f.n, "lg")) base = nnum({10, 1});
+    else if (!strcmp(f.n, "log")) {
+      if (*ps == '_') ps++;
+      if (dig(*ps)) base = pNumber();
+      else if (*ps == '(') { const char *q = ps; base = pParen(); (void)q; }
+      else { perr = "Основание логарифма: log_2(x)"; return 0; }
+    }
+    const int a = pArg();
+    if (f.f == 99) return nn(T_POW, nn(T_E), a);
+    return nf(f.f, a, base);
+  }
+  if (*p == 'e') { ps++; return nn(T_E); }
+  perr = isalpha((uint8_t)*p) ? "Только переменные x и y" : "Не понял выражение";
+  return 0;
+}
+static int pPow() {
+  int a = pPrim();
+  for (;;) {
+    if (u2(ps, 0xC2, 0xB2)) { ps += 2; a = nn(T_POW, a, nnum({2, 1})); }
+    else if (u2(ps, 0xC2, 0xB3)) { ps += 2; a = nn(T_POW, a, nnum({3, 1})); }
+    else break;
+  }
+  skp();
+  if (*ps == '^') {
+    ps++; skp();
+    bool ng = false;
+    if (isMinus(ps)) { ng = true; ps += *ps == '-' ? 1 : 3; } else if (*ps == '+') ps++;
+    int e = pPow();
+    if (ng) e = nn(T_NEG, e);
+    a = nn(T_POW, a, e);
+  }
+  return a;
+}
+static int pUnary() {
+  skp();
+  if (isMinus(ps)) { ps += *ps == '-' ? 1 : 3; return nn(T_NEG, pUnary()); }
+  if (*ps == '+') { ps++; return pUnary(); }
+  return pPow();
+}
+static bool startsPrim() {
+  skp();
+  const char c = *ps;
+  if (!c) return false;
+  if (c == '(' || dig(c) || isX(ps) || isPi(ps) || isSqrt(ps) || isalpha((uint8_t)c)) return true;
+  return c == '|' && absD == 0;
+}
+static int pTerm() {
+  int a = pUnary();
+  while (!perr) {
+    skp();
+    if (*ps == '*' || u2(ps, 0xC2, 0xB7) || u2(ps, 0xC3, 0x97)) { ps += *ps == '*' ? 1 : 2; a = nn(T_MUL, a, pUnary()); }
+    else if (*ps == '/' || u2(ps, 0xC3, 0xB7)) { ps += *ps == '/' ? 1 : 2; a = nn(T_DIV, a, pUnary()); }
+    else if (startsPrim()) a = nn(T_MUL, a, pPow());
+    else break;
+  }
+  return a;
+}
+static int pExpr() {
+  int a = pTerm();
+  while (!perr) {
+    skp();
+    if (*ps == '+') { ps++; a = nn(T_ADD, a, pTerm()); }
+    else if (isMinus(ps)) { ps += *ps == '-' ? 1 : 3; a = nn(T_ADD, a, nn(T_NEG, pTerm())); }
+    else break;
+  }
+  return a;
+}
+
+// ===== вычисление =====
+static int gMode;      // 0: обычно; 1: x зафиксирован (gFix), переменная поиска идёт как x параметр -> это y; 2: y зафиксирован
+static double gFix;
+static double ev(int i, double x, double y = 0) {
+  const Nd &d = pool[i];
+  switch (d.t) {
+    case T_NUM: return fv(d.v);
+    case T_X: return gMode == 1 ? gFix : x;
+    case T_Y: return gMode == 1 ? x : gMode == 2 ? gFix : y;
+    case T_PI: return M_PI;
+    case T_E: return M_E;
+    case T_ADD: return ev(d.a, x, y) + ev(d.b, x, y);
+    case T_MUL: return ev(d.a, x, y) * ev(d.b, x, y);
+    case T_DIV: { const double q = ev(d.b, x, y); return q == 0 ? NAN : ev(d.a, x, y) / q; }
+    case T_NEG: return -ev(d.a, x, y);
+    case T_POW: { const double b = ev(d.a, x, y), e = ev(d.b, x, y); return (b == 0 && e <= 0) ? NAN : pow(b, e); }
+  }
+  const double u = ev(d.a, x, y);
+  switch (d.f) {
+    case F_SQRT: return sqrt(u);
+    case F_ABS: return fabs(u);
+    case F_SIN: return sin(u);
+    case F_COS: return cos(u);
+    case F_TG: return tan(u);
+    case F_CTG: return 1.0 / tan(u);
+    case F_LN: return log(u);
+    case F_LOG: { const double b = ev(d.b, x, y); return (b <= 0 || b == 1) ? NAN : log(u) / log(b); }
+    case F_ASIN: return asin(u);
+    case F_ACOS: return acos(u);
+    case F_ATG: return atan(u);
+    default: return M_PI / 2 - atan(u);
+  }
+}
+static bool hasV(int i, uint8_t t) { const Nd &d = pool[i]; if (d.t == t) return true; return (d.a >= 0 && hasV(d.a, t)) || (d.b >= 0 && hasV(d.b, t)); }
+static bool hasX(int i) { return hasV(i, T_X); }
+
+// ===== запись выражения в LaTeX =====
+static bool startsDigit(int i) { const Nd &d = pool[i]; return d.t == T_NUM || ((d.t == T_POW || d.t == T_MUL) && startsDigit(d.a)); }
+static void tex(String &o, int i, int pr) {  // pr: 0 - верх, 1 - слагаемое, 2 - множитель, 3 - правый множитель, 4 - основание степени
+  const Nd &d = pool[i];
+  switch (d.t) {
+    case T_NUM: if (pr >= 4 && (d.v.d != 1 || d.v.n < 0)) { o += "("; fr(o, d.v); o += ")"; } else fr(o, d.v); return;
+    case T_X: o += "x"; return;
+    case T_Y: o += "y"; return;
+    case T_PI: o += "\\pi "; return;
+    case T_E: o += "e"; return;
+    case T_NEG: { const bool p = pr >= 2; if (p) o += "("; o += "-"; tex(o, d.a, 2); if (p) o += ")"; return; }
+    case T_ADD: {
+      const bool p = pr > 1; if (p) o += "(";
+      tex(o, d.a, 1);
+      const Nd &b = pool[d.b];
+      if (b.t == T_NEG) { o += "-"; tex(o, b.a, 2); } else { o += "+"; tex(o, d.b, 1); }
+      if (p) o += ")";
+      return;
+    }
+    case T_MUL: {
+      const bool p = pr > 2; if (p) o += "(";
+      tex(o, d.a, 2);
+      if (startsDigit(d.b) || pool[d.b].t == T_DIV) o += "\\cdot ";
+      tex(o, d.b, 3);
+      if (p) o += ")";
+      return;
+    }
+    case T_DIV: { const bool p = pr >= 4; if (p) o += "("; o += "\\frac{"; tex(o, d.a, 0); o += "}{"; tex(o, d.b, 0); o += "}"; if (p) o += ")"; return; }
+    case T_POW: tex(o, d.a, 4); o += "^{"; tex(o, d.b, 0); o += "}"; return;
+  }
+  const bool p = pr >= 4; if (p) o += "(";
+  static const char *const NM[] = {"", "", "\\sin", "\\cos", "\\tg", "\\ctg", "\\ln", "", "\\arcsin", "\\arccos", "\\arctg", "\\text{arcctg}"};
+  const Nd &a = pool[d.a];
+  switch (d.f) {
+    case F_SQRT: o += "\\sqrt{"; tex(o, d.a, 0); o += "}"; break;
+    case F_ABS: o += "\\left|"; tex(o, d.a, 0); o += "\\right|"; break;
+    default: {
+      if (d.f == F_LOG) {
+        const Nd &b = pool[d.b];
+        if (b.t == T_NUM && b.v.n == 10 && b.v.d == 1) o += "\\lg"; else { o += "\\log_{"; tex(o, d.b, 0); o += "}"; }
+      } else o += NM[d.f];
+      if (a.t == T_X || a.t == T_PI || (a.t == T_NUM && a.v.d == 1 && a.v.n >= 0)) { o += " "; tex(o, d.a, 4); }
+      else { o += "("; tex(o, d.a, 0); o += ")"; }
+    }
+  }
+  if (p) o += ")";
+}
+
+// ===== дробно-рациональное уравнение: точное решение =====
+static P forb[6];
+static int nfb;
+static bool useSub;   // подстановка: x и y заменяются рациональными функциями одной переменной
+static RF subX, subY;
+static bool rat(int i, RF &o) {
+  const Nd &d = pool[i];
+  RF a, b;
+  switch (d.t) {
+    case T_NUM: o = rk(d.v); return true;
+    case T_X: if (useSub) o = subX; else o = {px(), pk({1, 1})}; return true;
+    case T_Y: if (!useSub) return false; o = subY; return true;
+    case T_NEG: if (!rat(d.a, a)) return false; a.n = pneg(a.n); o = a; return true;
+    case T_ADD: if (!rat(d.a, a) || !rat(d.b, b)) return false; o = radd(a, b); return !bad;
+    case T_MUL: if (!rat(d.a, a) || !rat(d.b, b)) return false; o = rmul(a, b); return !bad;
+    case T_DIV:
+      if (!rat(d.a, a) || !rat(d.b, b) || b.n.n < 0) return false;
+      if (b.n.n > 0 && nfb < 6) forb[nfb++] = pmonic(b.n);   // нули знаменателя не входят в ОДЗ
+      o = rdiv(a, b); return !bad;
+    case T_POW: {
+      const Nd &e = pool[d.b];
+      if (e.t != T_NUM || e.v.d != 1 || e.v.n > MD || e.v.n < -MD || !rat(d.a, a)) return false;
+      int k = e.v.n;
+      if (k < 0) { if (a.n.n < 0) return false; if (a.n.n > 0 && nfb < 6) forb[nfb++] = pmonic(a.n); const P t = a.n; a.n = a.d; a.d = t; k = -k; }
+      o = rk({1, 1});
+      for (; k > 0; k--) o = rmul(o, a);
+      return !bad;
+    }
+  }
+  return false;
+}
+
+struct Root { double v; bool q; Fr r; char t[80]; bool pole; };  // pole: точка, где функция не определена
+static int addRoot(Root *o, int n, int mx, double v, bool q, Fr r, const char *t) {
+  if (n >= mx) return n;
+  o[n].v = v; o[n].q = q; o[n].r = r; o[n].pole = false; strlcpy(o[n].t, t, sizeof o[n].t);
+  return n + 1;
+}
+static int toInt(const P &p, ll *a) {  // целые коэффициенты без общего множителя, старший > 0
+  ll L = 1;
+  for (int i = 0; i <= p.n; i++) { L = L / gcdl(L, p.c[i].d) * p.c[i].d; if (L > 1000000000000LL) { bad = true; return -1; } }
+  ll g = 0;
+  for (int i = 0; i <= p.n; i++) { a[i] = (ll)p.c[i].n * (L / p.c[i].d); g = gcdl(g, a[i]); }
+  if (g > 1) for (int i = 0; i <= p.n; i++) a[i] /= g;
+  if (a[p.n] < 0) for (int i = 0; i <= p.n; i++) a[i] = -a[i];
+  return p.n;
+}
+static int divs(ll n, ll *o, int cap) {
+  int c = 0;
+  for (ll i = 1; i * i <= n; i++) if (n % i == 0) { if (c < cap) o[c++] = i; if (i != n / i && c < cap) o[c++] = n / i; }
+  return c;
+}
+static bool ratRoot(ll *a, int &m, Fr &root) {  // теорема о рациональных корнях
+  static ll d0[300], dm[300];
+  const ll A0 = a[0] < 0 ? -a[0] : a[0], AM = a[m] < 0 ? -a[m] : a[m];
+  const int n0 = divs(A0, d0, 300), nm = divs(AM, dm, 300);
+  if ((long)n0 * nm > 60000) return false;
+  for (int i = 0; i < n0; i++) for (int j = 0; j < nm; j++) {
+    const ll p = d0[i], q = dm[j];
+    if (gcdl(p, q) != 1) continue;
+    for (int s = 1; s >= -1; s -= 2) {
+      const double r = s * (double)p / (double)q;
+      double f = 0, sc = 0;
+      for (int k = m; k >= 0; k--) { f = f * r + (double)a[k]; sc = sc * fabs(r) + fabs((double)a[k]); }
+      if (fabs(f) > 1e-9 * sc) continue;
+      const bool b0 = bad; bad = false;
+      const Fr rr = mk(s * p, q);
+      Fr acc = mk(a[m], 1), qc[MD + 1];
+      for (int k = m - 1; k >= 0; k--) { qc[k] = acc; acc = fadd(fmul(acc, rr), mk(a[k], 1)); }
+      const bool okc = !bad && acc.n == 0;
+      bad = b0;
+      if (!okc) continue;
+      P qp = pz(); for (int k = 0; k < m; k++) qp.c[k] = qc[k]; qp.n = m - 1; ptrim(qp);
+      root = rr;
+      m = toInt(qp, a);
+      return true;
+    }
+  }
+  return false;
+}
+static void radStr(char *b, size_t cap, ll B, ll K, ll M, int sg, ll DEN) {  // (B + sg*K*sqrt(M)) / DEN, сокращённая
+  const ll g = gcdl(gcdl(B, K), DEN);
+  B /= g; K /= g; DEN /= g;
+  char n[60]; int l = 0;
+  if (B) l += snprintf(n + l, sizeof n - l, "%lld", B);
+  if (sg < 0) n[l++] = '-'; else if (B) n[l++] = '+';
+  if (K != 1) l += snprintf(n + l, sizeof n - l, "%lld", K);
+  snprintf(n + l, sizeof n - l, "\\sqrt{%lld}", M);
+  if (DEN == 1) snprintf(b, cap, "%s", n); else snprintf(b, cap, "\\frac{%s}{%lld}", n, DEN);
+}
+static void rad(ll d, ll &k, ll &m) { k = 1; m = d; for (ll i = 2; i * i <= m; i++) while (m % (i * i) == 0) { m /= i * i; k *= i; } }  // sqrt(d) = k*sqrt(m)
+static int dk(const ll *a, int m, double *rv) {  // все вещественные корни приближённо (метод Дюрана - Кернера)
+  double c[MD + 1], zr[MD], zi[MD];
+  for (int i = 0; i <= m; i++) c[i] = (double)a[i] / (double)a[m];
+  double R = 1;
+  for (int i = 0; i < m; i++) R = fmax(R, 1 + fabs(c[i]));
+  for (int k = 0; k < m; k++) { const double an = 2 * M_PI * k / m + 0.4; zr[k] = 0.6 * R * cos(an); zi[k] = 0.6 * R * sin(an); }
+  for (int it = 0; it < 500; it++) {
+    double md = 0;
+    for (int k = 0; k < m; k++) {
+      double pr = 1, pi = 0;
+      for (int i = m - 1; i >= 0; i--) { const double tr = pr * zr[k] - pi * zi[k] + c[i]; pi = pr * zi[k] + pi * zr[k]; pr = tr; }
+      double dr = 1, di = 0;
+      for (int j = 0; j < m; j++) if (j != k) { const double er = zr[k] - zr[j], ei = zi[k] - zi[j]; const double t = dr * er - di * ei; di = dr * ei + di * er; dr = t; }
+      const double den = dr * dr + di * di;
+      if (den == 0) continue;
+      const double qr = (pr * dr + pi * di) / den, qi = (pi * dr - pr * di) / den;
+      zr[k] -= qr; zi[k] -= qi; md = fmax(md, fabs(qr) + fabs(qi));
+    }
+    if (md < 1e-14) break;
+  }
+  int n = 0;
+  for (int k = 0; k < m; k++) if (fabs(zi[k]) < 1e-6 * (1 + fabs(zr[k]))) {
+    double x = zr[k];
+    for (int it = 0; it < 4; it++) { double f = 0, df = 0; for (int i = m; i >= 0; i--) { df = df * x + f; f = f * x + (double)a[i]; } if (df != 0) x -= f / df; }
+    rv[n++] = x;
+  }
+  return n;
+}
+// Все различные вещественные корни многочлена: рациональные, квадратные (радикалы), биквадратные, остальные приближённо
+static int psolve(const P &p0, Root *out, int mx) {
+  int cnt = 0;
+  if (p0.n < 1) return 0;
+  ll a[MD + 1];
+  int m = toInt(p0, a);
+  if (m < 1) return 0;
+  while (m >= 1 && a[0] == 0) { for (int i = 0; i < m; i++) a[i] = a[i + 1]; m--; if (!cnt) cnt = addRoot(out, cnt, mx, 0, true, {0, 1}, ""); }
+  Fr r;
+  while (m >= 1 && ratRoot(a, m, r)) cnt = addRoot(out, cnt, mx, fv(r), true, r, "");
+  char t[80];
+  if (m == 2) {
+    const ll D = a[1] * a[1] - 4 * a[2] * a[0];
+    if (D > 0) {
+      ll K, M; rad(D, K, M);
+      for (int sg = -1; sg <= 1; sg += 2) {
+        radStr(t, sizeof t, -a[1], K, M, sg, 2 * a[2]);
+        cnt = addRoot(out, cnt, mx, (-a[1] + sg * sqrt((double)D)) / (2.0 * a[2]), false, {0, 1}, t);
+      }
+    }
+  } else if (m == 4 && !a[1] && !a[3]) {  // биквадратное: y = x^2
+    const ll D = a[2] * a[2] - 4 * a[4] * a[0];
+    if (D >= 0) {
+      ll K, M; rad(D, K, M);
+      for (int sg = -1; sg <= 1; sg += 2) {
+        const double y = (-a[2] + sg * sqrt((double)D)) / (2.0 * a[4]);
+        if (y <= 0) continue;
+        char yt[64];
+        if (M == 1) {  // y - рациональное
+          const Fr yq = mk(-a[2] + sg * K, 2 * a[4]);
+          if (yq.d == 1) snprintf(yt, sizeof yt, "%d", (int)yq.n); else snprintf(yt, sizeof yt, "\\frac{%d}{%d}", (int)yq.n, (int)yq.d);
+        } else radStr(yt, sizeof yt, -a[2], K, M, sg, 2 * a[4]);
+        snprintf(t, sizeof t, "\\sqrt{%s}", yt); cnt = addRoot(out, cnt, mx, -sqrt(y), false, {0, 1}, "");
+        snprintf(out[cnt - 1].t, sizeof out[cnt - 1].t, "-\\sqrt{%s}", yt);
+        cnt = addRoot(out, cnt, mx, sqrt(y), false, {0, 1}, t);
+      }
+    }
+  } else if (m >= 3) {
+    double rv[MD];
+    const int k = dk(a, m, rv);
+    for (int i = 0; i < k; i++) cnt = addRoot(out, cnt, mx, rv[i], false, {0, 1}, "");
+  }
+  for (int i = 1; i < cnt; i++) { Root x = out[i]; int j = i - 1; while (j >= 0 && out[j].v > x.v) { out[j + 1] = out[j]; j--; } out[j + 1] = x; }
+  int w = 0;
+  for (int i = 0; i < cnt; i++) if (!w || fabs(out[i].v - out[w - 1].v) > 1e-9 * (1 + fabs(out[i].v))) out[w++] = out[i];
+  return w;
+}
+static char vch = 'x';  // имя переменной в записи ответа (x или y)
+static void ptex(String &o, const ll *a, int m) {  // многочлен с целыми коэффициентами
+  bool first = true;
+  for (int i = m; i >= 0; i--) {
+    if (!a[i]) continue;
+    const ll c = a[i] < 0 ? -a[i] : a[i];
+    if (a[i] < 0) o += "-"; else if (!first) o += "+";
+    if (c != 1 || i == 0) pf(o, "%lld", c);
+    if (i >= 2) pf(o, "%c^%d", vch, i); else if (i == 1) o += vch;
+    first = false;
+  }
+  if (first) o += "0";
+}
+static void rootTex(String &o, const Root &r) {
+  if (r.q) { fr(o, r.r); if (r.r.d != 1) { o += "\\;"; dec(o, r.v); } }
+  else if (r.t[0]) { o += r.t; o += "\\;"; dec(o, r.v); }
+  else dec(o, r.v);
+}
+static void prRoot(String &o, int i, int n, const Root &r) {
+  if (n > 1) pf(o, "$%c_%d", vch, i + 1); else pf(o, "$%c", vch);
+  if (!r.q && !r.t[0]) { dec(o, r.v); o += "$\n"; return; }
+  o += "="; rootTex(o, r); o += "$\n";
+}
+static bool vanishes(const P &p, double v) { double sc; const double f = pev(p, v, &sc); return fabs(f) <= 1e-9 * (sc + 1e-300) + 1e-12; }
+
+static Root kp[10];   // подходящие корни после ratSolve
+static int nkeep;
+// Решает n/d = 0 и печатает решение. Возвращает 1 - тождество (любое значение), иначе 0; подходящие корни - в kp[0..nkeep)
+static int ratSolve(String &o, RF &rf) {
+  nkeep = 0;
+  if (rf.n.n < 0) { o += nfb ? "Тождество: подходит любое значение из ОДЗ\n" : "Тождество: подходит любое значение\n"; return 1; }
+  static Root rs[10], ex[10];
+  if (nfb) {  // ОДЗ: нули знаменателей
+    int ne = 0;
+    for (int i = 0; i < nfb; i++) { Root t[6]; const int k = psolve(forb[i], t, 6); for (int j = 0; j < k && ne < 10; j++) ex[ne++] = t[j]; }
+    for (int i = 1; i < ne; i++) { Root x = ex[i]; int j = i - 1; while (j >= 0 && ex[j].v > x.v) { ex[j + 1] = ex[j]; j--; } ex[j + 1] = x; }
+    int w = 0; for (int i = 0; i < ne; i++) if (!w || fabs(ex[i].v - ex[w - 1].v) > 1e-9) ex[w++] = ex[i];
+    if (w) { o += "ОДЗ: "; for (int i = 0; i < w; i++) { pf(o, i ? ", $%c\\ne" : "$%c\\ne", vch); if (ex[i].q) fr(o, ex[i].r); else if (ex[i].t[0]) o += ex[i].t; else dec(o, ex[i].v); o += "$"; } o += "\n"; }
+  }
+  if (rf.n.n == 0) { o += "Решений нет\n"; return 0; }
+  ll a[MD + 1];
+  const int m = toInt(rf.n, a);
+  if (m < 0) { o += "Слишком сложные числа\n"; return 0; }
+  o += "Приводим к виду:\n$"; ptex(o, a, m); o += "=0$\n";
+  if (m == 2) {
+    const ll D = a[1] * a[1] - 4 * a[2] * a[0];
+    char pb[24], pc[24];
+    snprintf(pb, sizeof pb, a[1] < 0 ? "(%lld)" : "%lld", a[1]); snprintf(pc, sizeof pc, a[0] < 0 ? "(%lld)" : "%lld", a[0]);
+    pf(o, "Дискриминант:\n$D=%s^2-4\\cdot%lld\\cdot%s=%lld$\n", pb, a[2], pc, D);
+    if (D < 0) { o += "D<0, корней нет\n"; return 0; }
+  }
+  const int n = psolve(rf.n, rs, 10);
+  String xs;
+  for (int i = 0; i < n; i++) {
+    bool out = false;
+    for (int j = 0; j < nfb; j++) if (vanishes(forb[j], rs[i].v)) out = true;
+    if (out) { pf(xs, "$%c=", vch); rootTex(xs, rs[i]); xs += "$ не входит в ОДЗ\n"; } else kp[nkeep++] = rs[i];
+  }
+  if (!nkeep) o += "Корней нет\n"; else { o += "Корни:\n"; for (int i = 0; i < nkeep; i++) prRoot(o, i, nkeep, kp[i]); }
+  o += xs;
+  return 0;
+}
+
+// ===== всё остальное: численно, с узнаванием точного вида =====
+static bool fin(double v) { return v == v && fabs(v) < 1e150; }
+static double resid(int l, int r, double x, double *sc, double y = 0) {
+  const double a = ev(l, x, y), b = ev(r, x, y);
+  *sc = fabs(a) + fabs(b) + 1;
+  return a - b;
+}
+// Точная запись числа v (дробь, кратное pi, радикал, логарифм). false - только десятичная запись
+static bool recog(String &o, double v, bool piFirst) {
+  if (fabs(v) < 1e-7) { o += "0"; return true; }
+  const double tol = 1e-7 * (1 + fabs(v));
+  for (int pass = 0; pass < 2; pass++) {
+    if ((pass == 0) == piFirst) {  // кратное pi
+      const double w = v / M_PI;
+      for (int q = 1; q <= 36; q++) {
+        const double p = round(w * q);
+        if (fabs(w - p / q) < 1e-7 && p != 0) {
+          const ll pn = (ll)p, g = gcdl(pn, q);
+          const ll P2 = pn / g, Q2 = q / g;
+          const ll ap = P2 < 0 ? -P2 : P2;
+          char ab[24]; if (ap == 1) ab[0] = 0; else snprintf(ab, sizeof ab, "%lld", ap);
+          const char *sg = P2 < 0 ? "-" : "";
+          if (Q2 == 1) pf(o, "%s%s\\pi ", sg, ab);
+          else pf(o, "%s\\frac{%s\\pi }{%lld}", sg, ab, Q2);
+          return true;
+        }
+      }
+    } else {  // рациональное
+      for (int q = 1; q <= 100; q++) {
+        const double p = round(v * q);
+        if (fabs(v - p / q) < tol) { const Fr f = mk((ll)p, q); fr(o, f); return true; }
+      }
+    }
+  }
+  static const int MS[] = {2, 3, 5, 6, 7, 10, 11, 13, 14, 15, 17, 19, 21, 22, 23, 26, 29, 30};
+  static const int CS[] = {1, 2, 3, 4, 6};
+  for (int c : CS) for (int b = 1; b <= 9; b++) for (int m : MS) for (int sg = 1; sg >= -1; sg -= 2) {
+    const double a = v * c - sg * b * sqrt((double)m);
+    const double ra = round(a);
+    if (fabs(a - ra) < 1e-6 && fabs(ra) <= 40 && gcdl(gcdl((ll)ra, b), c) == 1) {
+      char t[64]; radStr(t, sizeof t, (ll)ra, b, m, sg, c); o += t; return true;
+    }
+  }
+  for (int bs = 0; bs < 5; bs++) {
+    static const int BS[] = {2, 3, 5, 10, 0};
+    const double lb = BS[bs] ? log((double)BS[bs]) : 1.0;
+    for (int n = 2; n <= 99; n++) {
+      const double lv = log((double)n) / lb;
+      if (fabs(fabs(v) - lv) < 1e-7 * (1 + lv)) {
+        if (v < 0) o += "-";
+        if (!BS[bs]) pf(o, "\\ln %d", n); else if (BS[bs] == 10) pf(o, "\\lg %d", n); else pf(o, "\\log_{%d}%d", BS[bs], n);
+        return true;
+      }
+    }
+  }
+  if (fabs(v - M_E) < tol) { o += "e"; return true; }
+  if (fabs(v - M_E * M_E) < tol) { o += "e^{2}"; return true; }
+  if (fabs(v - 1 / M_E) < tol) { o += "\\frac{1}{e}"; return true; }
+  char b[28]; snprintf(b, sizeof b, "%.4f", v);
+  char *e = b + strlen(b);
+  while (e[-1] == '0') *--e = 0;
+  if (e[-1] == '.') *--e = 0;
+  o += strcmp(b, "-0") ? b : "0";
+  return false;
+}
+static bool periodic(int l, int r, double T) {
+  int ok = 0;
+  for (int j = 0; j < 40; j++) {
+    const double x = -4.1 + j * 0.2137;
+    double s1, s2;
+    const double f1 = resid(l, r, x, &s1), f2 = resid(l, r, x + T, &s2);
+    if (!fin(f1) && !fin(f2)) continue;
+    if (!fin(f1) || !fin(f2)) return false;
+    if (fabs(f1 - f2) > 1e-9 * s1) return false;
+    ok++;
+  }
+  return ok >= 12;
+}
+static const double PTC[] = {M_PI / 6, M_PI / 4, M_PI / 3, M_PI / 2, M_PI, 2 * M_PI, 4 * M_PI, 6 * M_PI};  // возможные периоды
+static const char *const PTT[] = {"\\frac{\\pi k}{6}", "\\frac{\\pi k}{4}", "\\frac{\\pi k}{3}", "\\frac{\\pi k}{2}", "\\pi k", "2\\pi k", "4\\pi k", "6\\pi k"};
+static const int8_t PHALF[] = {-1, -1, 0, 1, 3, 4, 5, -1};  // период вдвое короче
+
+// Особые точки функции (нули, разрывы, границы области определения) - для чисел и неравенств
+static Root cr[42];
+static int ncr;
+static double snapR(double v) {  // близко к дроби с небольшим знаменателем - берём саму дробь
+  for (int q = 1; q <= 100; q++) { const double p = round(v * q); if (fabs(v - p / q) < 1e-9 * (1 + fabs(v))) return p / q; }
+  return v;
+}
+static void addCrit(double v, bool pole) {
+  if (ncr >= 40) return;
+  cr[ncr].v = pole ? v : snapR(v); cr[ncr].q = false; cr[ncr].r = {0, 1}; cr[ncr].t[0] = 0; cr[ncr].pole = pole;
+  ncr++;
+}
+static void critFinish(double per) {  // отсортировать, склеить повторы (период per > 0 - точки по кругу)
+  if (per > 0) for (int i = 0; i < ncr; i++) cr[i].v -= per * floor(cr[i].v / per + 0.5 - 1e-6);
+  std::sort(cr, cr + ncr, [](const Root &a, const Root &b) { return a.v < b.v; });
+  int w = 0;
+  for (int i = 0; i < ncr; i++) {
+    if (w && fabs(cr[i].v - cr[w - 1].v) <= 1e-7 * (1 + fabs(cr[i].v))) {
+      const bool p = cr[w - 1].pole || cr[i].pole;
+      if (!cr[w - 1].q && !cr[w - 1].t[0] && (cr[i].q || cr[i].t[0])) cr[w - 1] = cr[i];
+      cr[w - 1].pole = p;
+    } else cr[w++] = cr[i];
+  }
+  if (per > 0 && w > 1 && fabs(cr[w - 1].v - cr[0].v - per) < 1e-6) { cr[0].pole = cr[0].pole || cr[w - 1].pole; w--; }
+  ncr = w;
+}
+static double dres(int l, int r, double x, double h) { double s; return resid(l, r, x + h, &s) - resid(l, r, x - h, &s); }
+// Сканирует [lo; hi]: добавляет в cr нули, разрывы, границы области определения, корни чётной кратности
+static void critNum(int l, int r, double lo, double hi, int N, int *finc, int *zer) {
+  const double h = (hi - lo) / N;
+  double xm2 = 0, xm1 = lo, fm2 = NAN, sc;
+  double fm1 = resid(l, r, lo, &sc), scm1 = sc;
+  for (int i = 1; i <= N && ncr < 40; i++) {
+    if (!(i & 1023)) yield();  // не мешаем остальным задачам
+    const double x = lo + i * h;
+    double s2; const double f = resid(l, r, x, &s2);
+    const bool fa = fin(fm1), fb = fin(f);
+    if (fb) { if (finc) (*finc)++; if (zer && fabs(f) < 1e-12 * s2) (*zer)++; }
+    if (fa && fb && ((fm1 < 0 && f > 0) || (fm1 > 0 && f < 0) || f == 0)) {
+      double a = xm1, b = x, fa2 = fm1;
+      for (int it = 0; it < 90; it++) {
+        const double mid = 0.5 * (a + b), fmid = resid(l, r, mid, &sc);
+        if (!fin(fmid)) break;
+        if ((fa2 < 0) == (fmid < 0) && fmid != 0) { a = mid; fa2 = fmid; } else b = mid;
+      }
+      const double xr = 0.5 * (a + b), fr2 = resid(l, r, xr, &sc);
+      addCrit(xr, !(fin(fr2) && fabs(fr2) <= 1e-7 * sc));          // не ноль - разрыв
+    } else if (fa != fb) {                                          // граница области определения
+      double a = fa ? xm1 : x, b = fa ? x : xm1;                    // a - там, где определена
+      for (int it = 0; it < 90; it++) { const double mid = 0.5 * (a + b); if (fin(resid(l, r, mid, &sc))) a = mid; else b = mid; }
+      addCrit(0.5 * (a + b), false);
+    } else if (fa && fb && fin(fm2) && fabs(fm1) <= fabs(fm2) && fabs(fm1) < fabs(f) && fabs(fm1) < 1e-2 * scm1) {  // корень чётной кратности
+      double a = xm2, b = x;
+      for (int it = 0; it < 100; it++) {
+        const double c1 = a + (b - a) * 0.382, c2 = a + (b - a) * 0.618;
+        double s;
+        if (fabs(resid(l, r, c1, &s)) < fabs(resid(l, r, c2, &s))) b = c2; else a = c1;
+      }
+      double xr = 0.5 * (a + b);
+      const double hd = 1e-5; double da = xr - 1e-4, db = xr + 1e-4;  // уточняем по нулю производной
+      double ga = dres(l, r, da, hd), gb = dres(l, r, db, hd);
+      if (fin(ga) && fin(gb) && ((ga < 0) != (gb < 0))) {
+        for (int it = 0; it < 80; it++) { const double mid = 0.5 * (da + db), gm = dres(l, r, mid, hd); if ((gm < 0) == (ga < 0)) { da = mid; ga = gm; } else db = mid; }
+        xr = 0.5 * (da + db);
+      }
+      const double fr2 = resid(l, r, xr, &sc);
+      if (fin(fr2) && fabs(fr2) <= 1e-9 * sc) addCrit(xr, false);
+    }
+    xm2 = xm1; xm1 = x; fm2 = fm1; fm1 = f; scm1 = s2;
+  }
+}
+static double nrts[80];  // корни последнего численного решения (для графика)
+static int nnr;
+static double nT;        // период серии (0 - корни по одному)
+static void numSolve(String &o, int l, int r) {
+  nnr = 0; nT = 0;
+  double T = 0; int ti = -1;
+  for (int i = 0; i < 8 && ti < 0; i++) if (periodic(l, r, PTC[i])) { T = PTC[i]; ti = i; }
+  double lo = -50, hi = 50; int N = 20000;
+  if (T > 0) { lo = -1.1 * T; hi = 1.1 * T; N = 12000; }
+  double *rts = nrts; int nr = 0;
+  ncr = 0;
+  int finc = 0, zer = 0;
+  critNum(l, r, lo, hi, N, &finc, &zer);
+  if (finc && zer * 100 > finc * 95) { o += "Тождество: подходит любое x из области определения\n"; return; }
+  for (int i = 0; i < ncr && nr < 78; i++) {  // из особых точек берём нули
+    if (cr[i].pole) continue;
+    double sc; const double f = resid(l, r, cr[i].v, &sc);
+    if (fin(f) && fabs(f) <= 1e-7 * sc) rts[nr++] = cr[i].v;
+  }
+  auto uniq = [&](double per) {  // отсортировать, убрать повторы (с учётом периода)
+    if (per > 0) for (int i = 0; i < nr; i++) rts[i] -= per * floor(rts[i] / per + 0.5 - 1e-6);  // в (-per/2; per/2]
+    std::sort(rts, rts + nr);
+    int w = 0;
+    for (int i = 0; i < nr; i++) {
+      if (w && fabs(rts[i] - rts[w - 1]) <= 1e-6) {  // повтор: оставляем более точный
+        double s1, s3;
+        if (fabs(resid(l, r, rts[i], &s1)) / s1 < fabs(resid(l, r, rts[w - 1], &s3)) / s3) rts[w - 1] = rts[i];
+      } else rts[w++] = rts[i];
+    }
+    if (per > 0 && w > 1 && fabs(rts[w - 1] - rts[0] - per) < 1e-6) w--;
+    nr = w;
+  };
+  uniq(T);
+  if (!nr) { o += T > 0 ? "Решений нет\n" : "Корней не найдено (искали на отрезке от -50 до 50)\n"; return; }
+  while (T > 0 && nr >= 2 && (nr & 1) == 0 && PHALF[ti] >= 0) {  // серии, повторяющиеся через полпериода, склеиваем
+    bool closed = true;
+    for (int i = 0; i < nr && closed; i++) {
+      double q = rts[i] + T / 2; q -= T * floor(q / T + 0.5 - 1e-6);
+      bool f = false; for (int j = 0; j < nr; j++) if (fabs(rts[j] - q) < 1e-6 || fabs(fabs(rts[j] - q) - T) < 1e-6) f = true;
+      if (!f) closed = false;
+    }
+    if (!closed) break;
+    T /= 2; ti = PHALF[ti];
+    uniq(T);
+  }
+  nnr = nr; nT = T;
+  if (T > 0) {
+    o += "Решения:\n";
+    static bool used[80], pr[80];
+    for (int i = 0; i < nr; i++) used[i] = pr[i] = false;
+    for (int i = 0; i < nr; i++)   // пары +-r
+      if (rts[i] > 1e-6 && rts[i] < T / 2 - 1e-6) for (int j = 0; j < nr; j++) if (!used[j] && fabs(rts[j] + rts[i]) < 1e-6) { used[j] = used[i] = true; pr[i] = true; break; }
+    for (int i = 0; i < nr; i++) {
+      if (used[i] && !pr[i]) continue;
+      String t; const bool ex = recog(t, rts[i], true);
+      if (fabs(rts[i]) < 1e-7) { o += "$x="; o += PTT[ti]; o += "$\n"; continue; }
+      o += "$x"; o += ex ? "=" : "\\approx "; o += pr[i] ? "\\pm " : ""; o += t; o += "+"; o += PTT[ti]; o += "$\n";
+    }
+    o += "k - любое целое число\n";
+  } else {
+    bool all = true;
+    for (int i = 0; i < nr && i < 12; i++) { String t; if (!recog(t, rts[i], false)) all = false; }
+    o += all ? "Корни:\n" : "Корни (численно):\n";
+    for (int i = 0; i < nr && i < 12; i++) {
+      String t; const bool ex = recog(t, rts[i], false);
+      if (nr > 1) pf(o, "$x_%d", i + 1); else o += "$x";
+      o += ex ? "=" : "\\approx "; o += t;
+      if (ex && fabs(rts[i] - round(rts[i])) > 1e-9) { o += "\\;"; dec(o, rts[i]); }
+      o += "$\n";
+    }
+    if (nr > 12) o += "и другие\n";
+  }
+}
+
+// ===== неравенства и системы условий с одной переменной: метод интервалов =====
+static bool sat(int op, double f, double tol) {
+  switch (op) {
+    case 0: return fabs(f) <= tol;
+    case 1: return f < -tol;
+    case 2: return f > tol;
+    case 3: return f <= tol;
+    case 4: return f >= -tol;
+  }
+  return fabs(f) > tol;
+}
+static bool allSat(double x) {  // выполняются все условия в точке x
+  for (int i = 0; i < ncd; i++) {
+    double sc; const double f = resid(cd[i].l, cd[i].r, x, &sc);
+    if (!fin(f) || !sat(cd[i].op, f, 1e-9 * sc)) return false;
+  }
+  return true;
+}
+static void ptTex(String &o, const Root &r) {  // точка в LaTeX: дробь, радикал или распознанное число
+  if (r.q) fr(o, r.r); else if (r.t[0]) o += r.t; else { String t; recog(t, r.v, false); o += t; }
+}
+static void critRat(const RF &rf) {  // особые точки дробно-рационального выражения: нули числителя и нули знаменателей
+  Root t[8];
+  int k = psolve(rf.n, t, 8);
+  for (int j = 0; j < k && ncr < 40; j++) cr[ncr++] = t[j];
+  for (int i = 0; i < nfb; i++) { k = psolve(forb[i], t, 8); for (int j = 0; j < k && ncr < 40; j++) { cr[ncr] = t[j]; cr[ncr].pole = true; ncr++; } }
+}
+static void perEnd(String &o, double v, int ti) {  // конец промежутка: v + период * k
+  if (fabs(v) < 1e-7) { o += PTT[ti]; return; }
+  String t; recog(t, v, true); o += t; o += "+"; o += PTT[ti];
+}
+static void ineqAnswer(String &o, const bool *inI, const bool *inP) {  // собрать ответ из промежутков и отдельных точек
+  const int n = ncr, E = 2 * n;
+  auto incl = [&](int k) { return (k & 1) ? inP[(k - 1) / 2] : inI[k / 2]; };  // 0: интервал, 1: точка, 2: интервал ...
+  String segs, iso; int ns = 0, ni = 0;
+  for (int e = 0; e <= E; e++) {
+    if (!incl(e)) continue;
+    const int s = e;
+    while (e + 1 <= E && incl(e + 1)) e++;
+    if (s == e && (s & 1)) { iso += ni++ ? ", $x=" : "$x="; ptTex(iso, cr[(s - 1) / 2]); iso += "$"; continue; }
+    if (ns++) segs += "\\cup ";
+    if (s & 1) { segs += "["; ptTex(segs, cr[(s - 1) / 2]); } else if (s == 0) segs += "(-\\infty"; else { segs += "("; ptTex(segs, cr[s / 2 - 1]); }
+    segs += ";\\,";
+    if (e & 1) { ptTex(segs, cr[(e - 1) / 2]); segs += "]"; } else if (e / 2 == n) segs += "+\\infty)"; else { ptTex(segs, cr[e / 2]); segs += ")"; }
+  }
+  if (!ns && !ni) { o += "Ответ: решений нет\n"; return; }
+  o += "Ответ: ";
+  if (ns) { o += "$x\\in "; o += segs; o += "$"; }
+  if (ni) { if (ns) o += " и "; o += iso; }
+  o += "\n";
+}
+static void ineqPer(String &o, double T, int ti) {  // периодические условия: промежутки на одном периоде + период * k
+  const int k = ncr;
+  if (!k) { o += allSat(0.137) ? "Ответ: $x\\in(-\\infty;+\\infty)$\n" : "Ответ: решений нет\n"; return; }
+  static bool inc[84];
+  for (int i = 0; i < k; i++) {
+    inc[2 * i] = !cr[i].pole && allSat(cr[i].v);
+    const double b = i + 1 < k ? cr[i + 1].v : cr[0].v + T;
+    inc[2 * i + 1] = allSat(0.5 * (cr[i].v + b));
+  }
+  const int L = 2 * k;
+  int s0 = -1;
+  for (int j = 0; j < L; j++) if (!inc[j]) { s0 = j; break; }
+  if (s0 < 0) { o += "Ответ: $x\\in(-\\infty;+\\infty)$\n"; return; }
+  String segs, iso; int ns = 0, ni = 0;
+  for (int m = 1; m < L; m++) {
+    if (!inc[(s0 + m) % L]) continue;
+    const int ms = m;
+    while (m + 1 < L && inc[(s0 + m + 1) % L]) m++;
+    const int is = (s0 + ms) % L, ie = (s0 + m) % L;
+    const double ss = s0 + ms >= L ? T : 0, se = s0 + m >= L ? T : 0;
+    double lv = cr[is / 2].v + ss, uv = lv;
+    if (!(ms == m && !(is & 1))) {
+      if (ie & 1) { const int i = (ie - 1) / 2; uv = (i + 1 < k ? cr[i + 1].v : cr[0].v + T) + se; } else uv = cr[ie / 2].v + se;
+    }
+    const double sh = T * floor(0.5 * (lv + uv) / T + 0.5 - 1e-6);   // сдвигаем на целое число периодов: промежуток ближе к нулю
+    lv -= sh; uv -= sh;
+    if (ms == m && !(is & 1)) { iso += ni++ ? ", $x=" : "$x="; perEnd(iso, lv, ti); iso += "$"; continue; }
+    if (ns++) segs += "\\cup ";
+    segs += (is & 1) ? "(" : "[";
+    perEnd(segs, lv, ti);
+    segs += ";\\,";
+    perEnd(segs, uv, ti);
+    segs += (ie & 1) ? ")" : "]";
+  }
+  if (!ns && !ni) { o += "Ответ: решений нет\n"; return; }
+  o += "Ответ: ";
+  if (ns) { o += "$x\\in "; o += segs; o += "$"; }
+  if (ni) { if (ns) o += " и "; o += iso; }
+  o += "\nk - любое целое число\n";
+}
+static const char *const OPT[] = {"=", "<", ">", "\\leq ", "\\geq ", "\\neq "};
+static void ineqSolve(String &o) {
+  o += ncd > 1 ? "Система:\n" : cd[0].op ? "Неравенство:\n" : "Уравнение:\n";
+  for (int i = 0; i < ncd; i++) { o += "$"; tex(o, cd[i].l, 0); o += OPT[cd[i].op]; tex(o, cd[i].r, 0); o += "$\n"; }
+  ncr = 0;
+  bool allRat = true;
+  for (int i = 0; i < ncd; i++) {
+    RF rf; nfb = 0; bad = false;
+    const int E = pool[cd[i].r].t == T_NUM && !pool[cd[i].r].v.n ? cd[i].l : nn(T_ADD, cd[i].l, nn(T_NEG, cd[i].r));
+    if (np >= NMAX - 1 || !rat(E, rf) || bad) { allRat = false; break; }
+    critRat(rf);
+  }
+  double T = 0; int ti = -1;
+  if (allRat) critFinish(0);
+  else {
+    ncr = 0; bad = false;
+    for (int i = 0; i < 8 && ti < 0; i++) { bool all = true; for (int c = 0; c < ncd && all; c++) all = periodic(cd[c].l, cd[c].r, PTC[i]); if (all) { T = PTC[i]; ti = i; } }
+    for (int c = 0; c < ncd; c++) { if (T > 0) critNum(cd[c].l, cd[c].r, -1.1 * T, 1.1 * T, 12000, nullptr, nullptr); else critNum(cd[c].l, cd[c].r, -50, 50, 20000, nullptr, nullptr); }
+    critFinish(T);
+  }
+  if (allRat) {  // ОДЗ и особые точки
+    bool any = false;
+    for (int i = 0; i < ncr; i++) if (cr[i].pole) { o += any ? ", $x\\ne" : "ОДЗ: $x\\ne"; ptTex(o, cr[i]); o += "$"; any = true; }
+    if (any) o += "\n";
+    if (ncr && ncr <= 8) { o += "Особые точки:"; for (int i = 0; i < ncr; i++) { o += i ? ", $" : " $"; ptTex(o, cr[i]); o += "$"; } o += "\n"; }
+  }
+  if (T > 0) { ineqPer(o, T, ti); return; }
+  bool inI[43], inP[42];
+  const int n = ncr;
+  for (int i = 0; i <= n; i++) {
+    if (!n) { inI[0] = false; static const double TP[] = {0.137, 1.7, -2.3, 10.5}; for (double t : TP) { double sc; if (fin(resid(cd[0].l, cd[0].r, t, &sc))) { inI[0] = allSat(t); break; } } }
+    else inI[i] = allSat(i == 0 ? cr[0].v - 1 : i == n ? cr[n - 1].v + 1 : 0.5 * (cr[i - 1].v + cr[i].v));
+  }
+  for (int i = 0; i < n; i++) inP[i] = !cr[i].pole && allSat(cr[i].v);
+  ineqAnswer(o, inI, inP);
+}
+
+// ===== система двух уравнений с x и y =====
+struct Aff { Fr a, b, c; bool ok; };  // a*x + b*y + c = 0
+static Fr toFr(double v, bool &ok) {
+  for (ll q = 1; q <= 1000; q++) { const double p = round(v * q); if (fabs(v - p / q) < 1e-9 * (1 + fabs(v))) return mk((ll)p, q); }
+  ok = false; return {0, 1};
+}
+static Aff affine(const Cond &cn) {  // уравнение линейное по x и y?
+  Aff A; A.a = A.b = A.c = {0, 1}; A.ok = true;
+  auto fxy = [&](double x, double y) { double s; return resid(cn.l, cn.r, x, &s, y); };
+  const double c0 = fxy(0, 0), a = fxy(1, 0) - c0, b = fxy(0, 1) - c0;
+  if (!fin(c0) || !fin(a) || !fin(b)) { A.ok = false; return A; }
+  static const double PT[][2] = {{2.3, -1.7}, {-3.1, 4.4}, {0.7, 0.9}, {5.5, -2.2}, {-1.3, -0.4}, {7.1, 6.3}};
+  for (const auto &p : PT) {
+    const double v = fxy(p[0], p[1]), q = a * p[0] + b * p[1] + c0;
+    if (!fin(v) || fabs(v - q) > 1e-9 * (1 + fabs(v) + fabs(q))) { A.ok = false; return A; }
+  }
+  A.a = toFr(a, A.ok); A.b = toFr(b, A.ok); A.c = toFr(c0, A.ok);
+  return A;
+}
+static void aInt(const Aff &A, ll &a, ll &b, ll &c) {  // целые коэффициенты: a*x + b*y = c
+  ll L = 1;
+  L = L / gcdl(L, A.a.d) * A.a.d; L = L / gcdl(L, A.b.d) * A.b.d; L = L / gcdl(L, A.c.d) * A.c.d;
+  a = (ll)A.a.n * (L / A.a.d); b = (ll)A.b.n * (L / A.b.d); c = -(ll)A.c.n * (L / A.c.d);
+  const ll g = gcdl(gcdl(a, b), c);
+  if (g > 1) { a /= g; b /= g; c /= g; }
+  if (a < 0 || (!a && b < 0)) { a = -a; b = -b; c = -c; }
+}
+static void lterm(String &o, ll k, const char *v, bool &first) {
+  if (!k) return;
+  const ll a = k < 0 ? -k : k;
+  if (k < 0) o += "-"; else if (!first) o += "+";
+  if (a != 1) pf(o, "%lld", a);
+  o += v; first = false;
+}
+static void linEq(String &o, ll a, ll b, ll c) { bool f = true; o += "$"; lterm(o, a, "x", f); lterm(o, b, "y", f); pf(o, "=%lld$\n", c); }
+struct Coord { double v; bool hasFr; Fr f; const char *tx; };
+static void coordOut(String &o, const Coord &c, bool &allEx) {
+  if (c.hasFr) { fr(o, c.f); return; }
+  if (c.tx && *c.tx) { o += c.tx; return; }
+  String t; const bool e = recog(t, c.v, false);
+  if (!e) { o += "\\approx "; allEx = false; }
+  o += t;
+}
+static void pairOut(String &o, const Coord &x, const Coord &y, bool &allEx) {
+  o += "$("; coordOut(o, x, allEx); o += ";\\,"; coordOut(o, y, allEx); o += ")$\n";
+}
+static Coord cFr(Fr f) { return {fv(f), true, f, nullptr}; }
+static Coord cNum(double v) { return {v, false, {0, 1}, nullptr}; }
+static Coord cRoot(const Root &r) { return r.q ? cFr(r.r) : Coord{r.v, false, {0, 1}, r.t}; }
+static void sysCramer(String &o, const Aff &A0, const Aff &A1) {
+  ll a1, b1, c1, a2, b2, c2;
+  aInt(A0, a1, b1, c1); aInt(A1, a2, b2, c2);
+  o += "Приводим к виду:\n"; linEq(o, a1, b1, c1); linEq(o, a2, b2, c2);
+  const ll D = a1 * b2 - a2 * b1, Dx = c1 * b2 - c2 * b1, Dy = a1 * c2 - a2 * c1;
+  pf(o, "Определители:\n$\\Delta=%lld$, $\\Delta_x=%lld$, $\\Delta_y=%lld$\n", D, Dx, Dy);
+  if (!D) {
+    if (!Dx && !Dy && (a1 || b1 || a2 || b2)) o += "Уравнения равносильны: бесконечно много решений\n"; else o += "Решений нет\n";
+    return;
+  }
+  const Fr x = mk(Dx, D), y = mk(Dy, D);
+  o += "$x=\\frac{\\Delta_x}{\\Delta}="; fr(o, x); o += "$\n$y=\\frac{\\Delta_y}{\\Delta}="; fr(o, y); o += "$\n";
+  o += "Ответ: $("; fr(o, x); o += ";\\,"; fr(o, y); o += ")$\n";
+}
+static void polyFr(String &o, const P &p, char v) {  // многочлен с дробными коэффициентами
+  bool first = true;
+  for (int i = p.n; i >= 0; i--) {
+    const Fr c = p.c[i];
+    if (!c.n) continue;
+    const Fr a = {c.n < 0 ? -c.n : c.n, c.d};
+    if (c.n < 0) o += "-"; else if (!first) o += "+";
+    if (i == 0 || a.n != 1 || a.d != 1) fr(o, a);
+    if (i >= 2) pf(o, "%c^%d", v, i); else if (i == 1) o += v;
+    first = false;
+  }
+  if (first) o += "0";
+}
+static void ratTex(String &o, const RF &r, char v) {
+  if (r.d.n == 0) polyFr(o, r.n, v);
+  else { o += "\\frac{"; polyFr(o, r.n, v); o += "}{"; polyFr(o, r.d, v); o += "}"; }
+}
+static double evalRF(const RF &r, double x) { const double d = pev(r.d, x); return d == 0 ? NAN : pev(r.n, x) / d; }
+static bool evalRFx(const RF &r, Fr x, Fr &out) {  // точное значение
+  const bool b0 = bad; bad = false;
+  Fr nv = {0, 1}, dv = {0, 1};
+  for (int i = r.n.n; i >= 0; i--) nv = fadd(fmul(nv, x), r.n.c[i]);
+  for (int i = r.d.n; i >= 0; i--) dv = fadd(fmul(dv, x), r.d.c[i]);
+  const bool ok = !bad && dv.n != 0;
+  if (ok) out = fdiv(nv, dv);
+  const bool ok2 = ok && !bad;
+  bad = b0;
+  return ok2;
+}
+// Выразить y (forY) или x из условия E=0, если оно линейно по этой переменной: E = g + b*var, ответ -g/b - дробно-рациональная функция другой переменной
+static bool isolate(int E, bool forY, RF &out) {
+  const RF zero = rk({0, 1}), one = rk({1, 1}), var = {px(), pk({1, 1})};
+  RF g, h;
+  useSub = true; nfb = 0; bad = false;
+  subX = forY ? var : zero; subY = forY ? zero : var;
+  bool ok = rat(E, g);
+  subX = forY ? var : one; subY = forY ? one : var;
+  ok = ok && rat(E, h);
+  useSub = false;
+  if (!ok || bad) return false;
+  const RF ng = {pneg(g.n), g.d};
+  const RF b = radd(h, ng);
+  if (b.n.n < 0 || bad) return false;
+  static const double PT[][2] = {{2.3, -1.7}, {-3.1, 4.4}, {0.7, 0.9}, {5.5, -2.2}, {-1.3, -0.4}, {7.1, 6.3}};
+  for (const auto &p : PT) {   // проверка: условие действительно линейно по этой переменной
+    const double w = forY ? p[0] : p[1], u = forY ? p[1] : p[0];
+    const double v = ev(E, p[0], p[1]), q = evalRF(g, w) + evalRF(b, w) * u;
+    if (!fin(v) || !fin(q) || fabs(v - q) > 1e-8 * (1 + fabs(v) + fabs(q))) return false;
+  }
+  out = rdiv(ng, b);
+  return !bad;
+}
+static bool sysTry(String &o, int Edef, int Eoth, bool forY) {
+  RF iso, rf;
+  if (!isolate(Edef, forY, iso)) return false;
+  const RF var = {px(), pk({1, 1})};
+  useSub = true; subX = forY ? var : iso; subY = forY ? iso : var; nfb = 0; bad = false;
+  const bool ok = np < NMAX - 1 && rat(Eoth, rf) && !bad;
+  useSub = false;
+  if (!ok) return false;
+  o += forY ? "Выражаем $y=" : "Выражаем $x="; ratTex(o, iso, forY ? 'x' : 'y'); o += "$ и подставляем в другое уравнение.\n";
+  vch = forY ? 'x' : 'y';
+  const int ident = ratSolve(o, rf);
+  vch = 'x';
+  if (ident) { o += "Бесконечно много решений: $"; o += forY ? "y=" : "x="; ratTex(o, iso, forY ? 'x' : 'y'); o += "$\n"; return true; }
+  if (!nkeep) { o += "Решений нет\n"; return true; }
+  o += "Решения:\n";
+  bool allEx = true;
+  for (int i = 0; i < nkeep; i++) {
+    const Root &t = kp[i];
+    Fr ev2; Coord other;
+    if (t.q && evalRFx(iso, t.r, ev2)) other = cFr(ev2); else other = cNum(evalRF(iso, t.v));
+    if (forY) pairOut(o, cRoot(t), other, allEx); else pairOut(o, other, cRoot(t), allEx);
+  }
+  return true;
+}
+static void sysNewton(String &o) {  // остальные системы: метод Ньютона из сетки начальных точек
+  static double sx[16], sy[16];
+  int ns = 0;
+  auto fxy = [&](double x, double y, double &f1, double &f2, double &sc) { double s1, s2; f1 = resid(cd[0].l, cd[0].r, x, &s1, y); f2 = resid(cd[1].l, cd[1].r, x, &s2, y); sc = s1 + s2; return fin(f1) && fin(f2); };
+  for (double x0 = -20; x0 <= 20 && ns < 14; x0 += 2.5) for (double y0 = -20; y0 <= 20 && ns < 14; y0 += 2.5) {
+    yield();
+    double x = x0 + 0.0137, y = y0 - 0.0091, f1, f2, sc;
+    bool ok = false;
+    for (int it = 0; it < 80; it++) {
+      if (!fxy(x, y, f1, f2, sc)) break;
+      if (fabs(f1) + fabs(f2) < 1e-13 * sc) { ok = true; break; }
+      const double h = 1e-7 * (1 + fabs(x)), k = 1e-7 * (1 + fabs(y));
+      double g1, g2, g3, g4, s;
+      if (!fxy(x + h, y, g1, g2, s) || !fxy(x, y + k, g3, g4, s)) break;
+      const double a11 = (g1 - f1) / h, a21 = (g2 - f2) / h, a12 = (g3 - f1) / k, a22 = (g4 - f2) / k;
+      const double det = a11 * a22 - a12 * a21;
+      if (fabs(det) < 1e-16) break;
+      const double dx = (f1 * a22 - f2 * a12) / det, dy = (a11 * f2 - a21 * f1) / det;
+      x -= dx; y -= dy;
+      if (fabs(x) > 1e4 || fabs(y) > 1e4) break;
+    }
+    if (!ok) continue;
+    bool dup = false;
+    for (int i = 0; i < ns; i++) if (fabs(sx[i] - x) < 1e-5 && fabs(sy[i] - y) < 1e-5) dup = true;
+    if (!dup) { sx[ns] = x; sy[ns] = y; ns++; }
+  }
+  if (!ns) { o += "Решений не найдено (искали при |x|, |y| до 20)\n"; return; }
+  for (int i = 1; i < ns; i++) { const double ax = sx[i], ay = sy[i]; int j = i - 1; while (j >= 0 && (sx[j] > ax + 1e-9 || (fabs(sx[j] - ax) <= 1e-9 && sy[j] > ay))) { sx[j + 1] = sx[j]; sy[j + 1] = sy[j]; j--; } sx[j + 1] = ax; sy[j + 1] = ay; }
+  String body; bool allEx = true;
+  for (int i = 0; i < ns; i++) pairOut(body, cNum(sx[i]), cNum(sy[i]), allEx);
+  o += allEx ? "Решения:\n" : "Решения (приближённо):\n"; o += body;
+}
+static void sysSolve(String &o) {
+  o += "Система:\n";
+  for (int i = 0; i < 2; i++) { o += "$"; tex(o, cd[i].l, 0); o += "="; tex(o, cd[i].r, 0); o += "$\n"; }
+  const Aff A0 = affine(cd[0]), A1 = affine(cd[1]);
+  if (A0.ok && A1.ok) { sysCramer(o, A0, A1); return; }
+  int E[2];
+  for (int i = 0; i < 2; i++) E[i] = pool[cd[i].r].t == T_NUM && !pool[cd[i].r].v.n ? cd[i].l : nn(T_ADD, cd[i].l, nn(T_NEG, cd[i].r));
+  const bool aff[2] = {A0.ok, A1.ok};
+  for (int pass = 0; pass < 2; pass++)  // сначала выражаем из линейного уравнения, потом из любого
+    for (int d = 0; d < 2; d++) for (int fy = 1; fy >= 0; fy--) {
+      if (pass == 0 && !aff[d]) continue;
+      if (np >= NMAX - 8) break;
+      if (sysTry(o, E[d], E[1 - d], fy)) return;
+    }
+  sysNewton(o);
+}
+
+static int solveCnt;
+// ===== график: y = f(x) или любое уравнение с x и y; точки на нём =====
+static int gN = -1, gZ = -1;   // явная функция y=f(x): узел f и узел нуля
+static int gL = -1, gR = -1;   // неявная кривая l = r
+static bool gImp;
+static char gSrc[100];
+static int gStamp;
+static double gmx[16], gmy[16];
+static int gnm;
+static bool gSet(const char *src, const char *&err) {
+  bad = false; np = 0; nfb = 0; useSub = false; perr = nullptr; absD = 0; ps = src; gMode = 0;
+  int l = pExpr(), r = -1;
+  skp();
+  bool eqs = false;
+  if (!perr && *ps == '=') { ps++; r = pExpr(); skp(); eqs = true; }
+  if (!perr && *ps) perr = "Лишние символы";
+  if (!perr && np >= NMAX - 2) perr = "Слишком длинная формула";
+  if (perr) { err = perr; gN = gL = -1; gSrc[0] = 0; return false; }
+  const bool yl = hasV(l, T_Y), yr = eqs && hasV(r, T_Y);
+  bool imp = false; int f = l;
+  if (eqs) { if (pool[l].t == T_Y && !yr) f = r; else if (pool[r].t == T_Y && !yl) f = l; else imp = true; }
+  else if (yl) { imp = true; r = nnum({0, 1}); }
+  gImp = imp;
+  if (imp) { gL = l; gR = r; gN = -1; } else { gN = f; gL = gR = -1; }
+  gZ = nnum({0, 1});
+  strlcpy(gSrc, src, sizeof gSrc);
+  gStamp = solveCnt;
+  return true;
+}
+static void gEnsure() { if (gSrc[0] && gStamp != solveCnt) { const char *e; gSet(gSrc, e); } }
+static bool gImplicit() { return gImp; }
+static double gEval(double x) { return gN < 0 ? NAN : ev(gN, x); }
+static double gF(double x, double y) { return gL < 0 ? NAN : ev(gL, x, y) - ev(gR, x, y); }  // левая часть минус правая (неявная кривая)
+static double gPeriod() { if (gN < 0) return 0; for (int i = 0; i < 8; i++) if (periodic(gN, gZ, PTC[i])) return PTC[i]; return 0; }
+static void coordApprox(String &o, const Coord &c, bool &allEx) {  // дробь + приближённо
+  coordOut(o, c, allEx);
+  if (c.hasFr && c.f.d != 1) { o += "\\;"; dec(o, c.v); }
+}
+// Значение по x ("x=2", "2") или x по значению y ("y=4"). Заполняет gmx/gmy - точки для отметки на графике
+static String gQuery(const char *src) {
+  String o; gnm = 0;
+  gStamp = -1; gEnsure();  // заново разобрать формулу: так узлов всегда хватает
+  if (gN < 0 && gL < 0) { o = "Сначала введите формулу"; return o; }
+  while (*src == ' ') src++;
+  bool yMode = false; const char *rhs = src;
+  if (isalpha((uint8_t)*src)) { const char *q = src + 1; while (*q == ' ') q++; if (*q == '=') { yMode = *src == 'y' || *src == 'Y'; rhs = q + 1; } }
+  perr = nullptr; absD = 0; ps = rhs; useSub = false; bad = false; nfb = 0; gMode = 0;
+  const int e = pExpr(); skp();
+  if (!perr && *ps) perr = "Лишние символы";
+  if (!perr && (hasX(e) || hasV(e, T_Y))) perr = "Здесь нужно число";
+  if (perr) { o = perr; o += "\nПример: x=2 или y=4"; return o; }
+  const double v = ev(e, 0);
+  if (!fin(v)) { o = "Не понял число\nПример: x=2 или y=4"; return o; }
+  RF cv; Fr vF = {0, 1}; bool vEx = false;
+  nfb = 0; bad = false;
+  if (rat(e, cv) && !bad && cv.n.n <= 0 && cv.d.n <= 0) { vF = cv.n.n < 0 ? Fr{0, 1} : cv.n.c[0]; vEx = true; }
+  bad = false; nfb = 0;
+  const Coord cv2 = vEx ? cFr(vF) : cNum(v);
+  bool allEx = true;
+  if (gImp) {  // неявная кривая: подставляем одну переменную, ищем другую
+    const int Ed = nn(T_ADD, gL, nn(T_NEG, gR));
+    o += yMode ? "Значение $y=" : "Значение $x="; coordApprox(o, cv2, allEx); o += "$\n";
+    if (vEx) {
+      useSub = true; nfb = 0; bad = false;
+      const RF cst = rk(vF), var = {px(), pk({1, 1})};
+      subX = yMode ? var : cst; subY = yMode ? cst : var;
+      RF rf;
+      const bool ok = np < NMAX - 1 && rat(Ed, rf) && !bad;
+      useSub = false;
+      if (ok) {
+        vch = yMode ? 'x' : 'y';
+        const int ident = ratSolve(o, rf);
+        vch = 'x';
+        if (ident) { o += "Подходит любое значение: прямая лежит на кривой\n"; return o; }
+        if (nkeep) o += "Точки кривой:\n";
+        for (int i = 0; i < nkeep; i++) {
+          if (yMode) pairOut(o, cRoot(kp[i]), cv2, allEx); else pairOut(o, cv2, cRoot(kp[i]), allEx);
+          if (gnm < 16) { gmx[gnm] = yMode ? kp[i].v : v; gmy[gnm] = yMode ? v : kp[i].v; gnm++; }
+        }
+        return o;
+      }
+      bad = false; nfb = 0;
+    }
+    gMode = yMode ? 2 : 1; gFix = v;   // численно: ищем нули по другой переменной
+    ncr = 0;
+    critNum(gL, gR, -50, 50, 20000, nullptr, nullptr);
+    critFinish(0);
+    double rs[16]; int n = 0;
+    for (int i = 0; i < ncr && n < 16; i++) { if (cr[i].pole) continue; double sc; const double f = resid(gL, gR, cr[i].v, &sc); if (fin(f) && fabs(f) <= 1e-7 * sc) rs[n++] = cr[i].v; }
+    gMode = 0;
+    if (!n) { o += "Точек нет\n"; return o; }
+    o += "Точки кривой (численно):\n";
+    for (int i = 0; i < n; i++) {
+      if (i < 6) { if (yMode) pairOut(o, cNum(rs[i]), cv2, allEx); else pairOut(o, cv2, cNum(rs[i]), allEx); }
+      if (gnm < 16) { gmx[gnm] = yMode ? rs[i] : v; gmy[gnm] = yMode ? v : rs[i]; gnm++; }
+    }
+    return o;
+  }
+  if (!yMode) {
+    const double yv = gEval(v);
+    if (!fin(yv)) { o += "При этом x функция не определена\n"; return o; }
+    Fr yF = {0, 1}; bool yEx = false;
+    if (vEx) { RF rf; if (rat(gN, rf) && !bad) yEx = evalRFx(rf, vF, yF); bad = false; nfb = 0; }
+    const Coord cy = yEx ? cFr(yF) : cNum(yv);
+    o += "Точка графика:\n$x="; coordApprox(o, cv2, allEx);
+    o += "$\n$y="; coordApprox(o, cy, allEx);
+    o += "$\n"; o += "Координаты: "; pairOut(o, cv2, cy, allEx);
+    gmx[0] = v; gmy[0] = yv; gnm = 1;
+    return o;
+  }
+  o += "Значение: $y="; coordApprox(o, cv2, allEx); o += "$\n";
+  const int E = nn(T_ADD, gN, nn(T_NEG, e));
+  RF rf; nfb = 0; bad = false;
+  if (np < NMAX - 1 && rat(E, rf) && !bad) {
+    const int ident = ratSolve(o, rf);
+    if (ident) { o += "Любое x: график совпадает с этой прямой\n"; return o; }
+    if (nkeep) o += "Точки графика:\n";
+    for (int i = 0; i < nkeep; i++) { pairOut(o, cRoot(kp[i]), cv2, allEx); if (gnm < 16) { gmx[gnm] = kp[i].v; gmy[gnm] = v; gnm++; } }
+    return o;
+  }
+  bad = false; nfb = 0;
+  numSolve(o, gN, e);
+  if (nT <= 0) {
+    if (nnr) o += "Точки графика:\n";
+    for (int i = 0; i < nnr && i < 6; i++) pairOut(o, cNum(nrts[i]), cv2, allEx);
+    for (int i = 0; i < nnr && gnm < 16; i++) { gmx[gnm] = nrts[i]; gmy[gnm] = v; gnm++; }
+  } else {
+    for (int i = 0; i < nnr; i++) for (int k = -6; k <= 6 && gnm < 16; k++) { const double x = nrts[i] + k * nT; if (fabs(x) < 60) { gmx[gnm] = x; gmy[gnm] = v; gnm++; } }
+  }
+  return o;
+}
+
+static String solve(const char *src) {
+  String o;
+  solveCnt++;
+  bad = false; nfb = 0; useSub = false; vch = 'x'; np = 0; perr = nullptr; absD = 0; ncd = 0; ps = src;
+  for (;;) {  // условия: уравнение, неравенство или несколько через ;
+    if (ncd >= 3) { perr = "Не больше трёх условий"; break; }
+    Cond &c = cd[ncd];
+    c.l = pExpr(); skp();
+    bool has = true; c.op = 0;
+    if (*ps == '=') ps++;
+    else if (*ps == '<') { ps++; if (*ps == '=') { ps++; c.op = 3; } else c.op = 1; }
+    else if (*ps == '>') { ps++; if (*ps == '=') { ps++; c.op = 4; } else c.op = 2; }
+    else if (*ps == '!' && ps[1] == '=') { ps += 2; c.op = 5; }
+    else if (u3(ps, 0xE2, 0x89, 0xA4)) { ps += 3; c.op = 3; }
+    else if (u3(ps, 0xE2, 0x89, 0xA5)) { ps += 3; c.op = 4; }
+    else if (u3(ps, 0xE2, 0x89, 0xA0)) { ps += 3; c.op = 5; }
+    else has = false;
+    c.r = has ? pExpr() : nnum({0, 1});
+    ncd++; skp();
+    if (perr) break;
+    if (*ps == ';') { ps++; skp(); if (!*ps) break; continue; }
+    break;
+  }
+  if (!perr && *ps) perr = "Лишние символы";
+  if (perr) { o = perr; o += "\nПримеры: (x2-3x)/(x-4)=12/(x-4)\nx2-5x+6<0; sin(x)=0.5\nx+y=5; x-y=1"; return o; }
+  bool anyY = false;
+  for (int i = 0; i < ncd; i++) anyY = anyY || hasV(cd[i].l, T_Y) || hasV(cd[i].r, T_Y);
+  if (anyY) {
+    if (ncd != 2) { o = "С переменными x и y нужна система из двух уравнений через ; например: x+y=5; x-y=1"; return o; }
+    if (cd[0].op || cd[1].op) { o = "Для x и y пока только системы уравнений"; return o; }
+    sysSolve(o); return o;
+  }
+  if (ncd > 1 || cd[0].op) { ineqSolve(o); return o; }
+  const int l = cd[0].l, r = cd[0].r;
+  o += "Уравнение:\n$"; tex(o, l, 0); o += "="; tex(o, r, 0); o += "$\n";
+  if (!hasX(l) && !hasX(r)) { const double a = ev(l, 0), b = ev(r, 0); o += fin(a) && fin(b) && fabs(a - b) < 1e-9 * (1 + fabs(a)) ? "Верное равенство\n" : "Неверное равенство\n"; return o; }
+  const int E = pool[r].t == T_NUM && !pool[r].v.n ? l : nn(T_ADD, l, nn(T_NEG, r));
+  RF rf;
+  if (np < NMAX - 1 && rat(E, rf) && !bad) { ratSolve(o, rf); return o; }
+  bad = false;
+  numSolve(o, l, r);
+  return o;
+}
+}  // namespace eq
+
+// ---- График y = f(x) или кривая F(x, y) = 0: масштаб по осям одинаковый (1:1), автомасштаб, ручной масштаб, отмеченные точки
+class Grapher {
+ public:
+  double cx = 0, cy = 0, sc = 6;  // центр окна (в единицах графика) и масштаб: пикселей на единицу, одинаково по x и y
+  bool autoMode = true;           // автомасштаб (иначе масштаб изменён вручную)
+  int nm = 0;                     // отмеченные точки
+  double mx[16], my[16];
+
+  void reset() { autoMode = true; nm = 0; fit(); }
+  void setMarks() { nm = eq::gnm; for (int i = 0; i < nm; i++) { mx[i] = eq::gmx[i]; my[i] = eq::gmy[i]; } }
+  void zoom(int dir) {  // dir > 0 - приблизить, < 0 - отдалить (от центра окна)
+    const double ns = sc * (dir > 0 ? 1.25 : 0.8);
+    if (ns < 1e-6 || ns > 1e7) return;
+    autoMode = false; sc = ns;
+  }
+  // Автомасштаб: окно подбирается так, чтобы кривая поместилась, а масштаб по x и y был один и тот же
+  void fit() {
+    eq::gEnsure();
+    if (eq::gImplicit()) { fitImplicit(); return; }
+    const double T = eq::gPeriod();
+    double Wd = 10;
+    if (T > 0) Wd = T <= 2 * M_PI + 1e-9 ? 2 * M_PI : T;
+    double lo = -Wd, hi = Wd;
+    int nl = 0, nr = 0;
+    for (int i = 0; i < 64; i++) { const double x = lo + (hi - lo) * (i + 0.5) / 64; if (eq::fin(eq::gEval(x))) (x < 0 ? nl : nr)++; }
+    if (nl * 5 < 32 && nr * 2 >= 32) { lo = -0.2 * Wd; hi = 1.8 * Wd; }        // слева функция не определена (корень, ln)
+    else if (nr * 5 < 32 && nl * 2 >= 32) { lo = -1.8 * Wd; hi = 0.2 * Wd; }
+    static double v[256];
+    int c = 0;
+    for (int i = 0; i < 256; i++) { const double y = eq::gEval(lo + (hi - lo) * i / 255.0); if (eq::fin(y) && fabs(y) < 1e9) v[c++] = y; }
+    cx = 0.5 * (lo + hi);
+    const double sx = (W - 1) / (hi - lo);       // масштаб, при котором весь x-диапазон помещается
+    if (c < 2) { cy = c ? v[0] : 0; sc = sx; return; }
+    std::sort(v, v + c);
+    double l = v[(int)(0.03 * (c - 1))], h = v[(int)(0.97 * (c - 1) + 0.5)];
+    double span = h - l;
+    if (span < 1e-9 * (1 + fabs(l))) { l -= 1; h += 1; span = 2; }
+    const double pad = 0.08 * span;
+    double s = (H - 1) / (span + 2 * pad);       // и весь y-диапазон
+    cy = 0.5 * (l + h);
+    if (s > sx) s = sx;
+    const double smin = (T > 0 ? 0.8 : 0.5) * sx;
+    if (s < smin) {                              // функция слишком "вытянута": показываем окрестность центра вместо крошечного графика
+      s = smin;
+      const double y0 = eq::gEval(cx);
+      cy = eq::fin(y0) ? y0 : v[c / 2];
+    }
+    sc = s;
+  }
+  void draw(Oled &o) {
+    eq::gEnsure();
+    o.setTextSize(1); o.setTextColor(WHITE);
+    const double hx = 0.5 * (W - 1), hy = 0.5 * (H - 1);
+    auto PX = [&](double x) { return (x - cx) * sc + hx; };
+    auto PY = [&](double y) { return hy - (y - cy) * sc; };
+    const double xmin = cx - hx / sc, xmax = cx + hx / sc, ymin = cy - hy / sc, ymax = cy + hy / sc;
+    const bool ax = ymin <= 0 && ymax >= 0, ay = xmin <= 0 && xmax >= 0;
+    const int y0 = ax ? (int)lround(PY(0)) : H - 2, x0 = ay ? (int)lround(PX(0)) : 1;
+    if (ax) for (int x = 0; x < W; x += 2) o.drawPixel(x, y0, 1);   // оси пунктиром
+    if (ay) for (int y = 0; y < H; y += 2) o.drawPixel(x0, y, 1);
+    const double st = tickStep(22 / sc);                              // деления: одинаковый шаг по обеим осям
+    int it = 0;
+    for (double t = ceil(xmin / st) * st; t <= xmax && it < 40; t += st, it++) o.drawFastVLine((int)lround(PX(t)), y0 - 1, 3, WHITE);
+    it = 0;
+    for (double t = ceil(ymin / st) * st; t <= ymax && it < 40; t += st, it++) o.drawFastHLine(x0 - 1, (int)lround(PY(t)), 3, WHITE);
+    if (eq::gImplicit()) drawImplicit(o);
+    else drawExplicit(o);
+    for (int i = 0; i < nm; i++) {  // отмеченные точки
+      const double px = PX(mx[i]), py = PY(my[i]);
+      if (px >= -3 && px < W + 3 && py >= -3 && py < H + 3) o.drawRect((int)lround(px) - 2, (int)lround(py) - 2, 5, 5);
+    }
+    // масштаб в правом нижнем углу: сколько пикселей в одной единице (1:5 - единица = 5 пикселей)
+    char b[20], n1[12];
+    if (sc >= 1) { num(n1, sc); snprintf(b, sizeof b, "1:%s", n1); } else { num(n1, 1 / sc); snprintf(b, sizeof b, "%s:1", n1); }
+    const int w = (int)strlen(b) * 6;
+    o.fillRect(W - w - 3, H - 9, w + 3, 9, BLACK);
+    o.setCursor(W - w - 1, H - 8); o.print(b);
+  }
+
+ private:
+  static const int W = 128, H = 64;  // экран целиком: 128 x 64
+
+  static void num(char *b, double v) { if (v >= 1000) snprintf(b, 12, "%.0f", v); else snprintf(b, 12, "%.3g", v); }
+  static double tickStep(double target) {  // шаг делений 1, 2 или 5 * 10^k, не меньше target
+    const double mag = pow(10.0, floor(log10(target))), n = target / mag;
+    return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * mag;
+  }
+  void drawExplicit(Oled &o) {
+    const double hx = 0.5 * (W - 1), hy = 0.5 * (H - 1);
+    int pxi = 0, pyi = 0; double py1 = 0, yprev = 0;
+    bool pv = false;
+    for (int col = 0; col < W; col++) {
+      const double x = cx + (col - hx) / sc, y = eq::gEval(x);
+      bool v = eq::fin(y);
+      const double py = v ? hy - (y - cy) * sc : 0;
+      if (v && fabs(py) > 3000) v = false;
+      if (v) {
+        const int pyr = (int)lround(py);
+        bool join = pv;
+        if (join && fabs(py - py1) > H) {  // большой скачок: разрыв (полюс) или просто крутой участок?
+          const double ym = eq::gEval(x - 0.5 / sc);
+          if (!eq::fin(ym) || ((ym - yprev) * (ym - y) > 0 && fabs(ym) > fabs(yprev) && fabs(ym) > fabs(y))) join = false;
+        }
+        if (join) o.drawLine(pxi, pyi, col, pyr); else o.drawPixel(col, pyr, 1);
+        pxi = col; pyi = pyr; py1 = py; yprev = y;
+      }
+      pv = v;
+    }
+  }
+  // Неявная кривая F(x, y) = 0: метод "марширующих квадратов" по ячейкам 2x2 пикселя
+  void drawImplicit(Oled &o) {
+    const int C = 2, NX = (W + C - 1) / C + 1, NY = (H + C - 1) / C + 1;
+    const double hx = 0.5 * (W - 1), hy = 0.5 * (H - 1);
+    static double ra[70], rb[70];
+    double *top = ra, *bot = rb;
+    auto val = [&](int gi, int gj) { return eq::gF(cx + (gi * C - hx) / sc, cy - (gj * C - hy) / sc); };
+    for (int i = 0; i < NX; i++) top[i] = val(i, 0);
+    for (int j = 0; j + 1 < NY; j++) {
+      for (int i = 0; i < NX; i++) bot[i] = val(i, j + 1);
+      for (int i = 0; i + 1 < NX; i++) {
+        const double a = top[i], b = top[i + 1], c = bot[i + 1], d = bot[i];
+        if (!eq::fin(a) || !eq::fin(b) || !eq::fin(c) || !eq::fin(d)) continue;
+        const int m = (a > 0 ? 8 : 0) | (b > 0 ? 4 : 0) | (c > 0 ? 2 : 0) | (d > 0 ? 1 : 0);
+        if (m == 0 || m == 15) continue;
+        const double px0 = i * C, py0 = j * C;
+        // точка пересечения ребра e (0 верх, 1 право, 2 низ, 3 лево) с кривой; false - ребро у разрыва
+        auto E = [&](int e, double &px, double &py) {
+          double u, w, t, qx, qy;
+          if (e == 0) { u = a; w = b; t = u / (u - w); px = px0 + t * C; py = py0; }
+          else if (e == 1) { u = b; w = c; t = u / (u - w); px = px0 + C; py = py0 + t * C; }
+          else if (e == 2) { u = d; w = c; t = u / (u - w); px = px0 + t * C; py = py0 + C; }
+          else { u = a; w = d; t = u / (u - w); px = px0; py = py0 + t * C; }
+          qx = cx + (px - hx) / sc; qy = cy - (py - hy) / sc;
+          const double f = eq::gF(qx, qy);
+          return eq::fin(f) && fabs(f) <= fmax(fabs(u), fabs(w));   // у полюса значение растёт, а не стремится к нулю
+        };
+        auto S = [&](int e1, int e2) { double x1, y1, x2, y2; if (E(e1, x1, y1) && E(e2, x2, y2)) o.drawLine((int)lround(x1), (int)lround(y1), (int)lround(x2), (int)lround(y2)); };
+        const bool cp = (a + b + c + d) > 0;  // знак в центре (для седловых ячеек)
+        switch (m) {
+          case 1: S(3, 2); break;
+          case 2: S(2, 1); break;
+          case 3: S(3, 1); break;
+          case 4: S(0, 1); break;
+          case 5: if (cp) { S(0, 3); S(2, 1); } else { S(0, 1); S(3, 2); } break;
+          case 6: S(0, 2); break;
+          case 7: S(0, 3); break;
+          case 8: S(0, 3); break;
+          case 9: S(0, 2); break;
+          case 10: if (cp) { S(0, 1); S(2, 3); } else { S(0, 3); S(2, 1); } break;
+          case 11: S(0, 1); break;
+          case 12: S(3, 1); break;
+          case 13: S(2, 1); break;
+          case 14: S(3, 2); break;
+        }
+      }
+      double *t = top; top = bot; bot = t;
+    }
+  }
+  // Автомасштаб неявной кривой: ищем, в каком окне кривая помещается целиком
+  void fitImplicit() {
+    static const double RS[] = {0.3, 1, 3, 10, 30, 100, 300, 1000, 3000, 10000};
+    double rFirst = 0, fx0 = 0, fx1 = 0, fy0 = 0, fy1 = 0;
+    bool fits = false;
+    for (double R : RS) {
+      double bx0 = 1e300, bx1 = -1e300, by0 = 1e300, by1 = -1e300;
+      const int N = 40; const double h = 2 * R / N;
+      static double row[2][41];
+      int cur = 0;
+      for (int i = 0; i <= N; i++) row[0][i] = eq::gF(-R + i * h, -R);
+      auto add = [&](double x, double y) { bx0 = fmin(bx0, x); bx1 = fmax(bx1, x); by0 = fmin(by0, y); by1 = fmax(by1, y); };
+      for (int i = 0; i < N; i++) { const double a = row[0][i], b = row[0][i + 1]; if (eq::fin(a) && eq::fin(b) && ((a > 0) != (b > 0))) add(-R + i * h + h * a / (a - b), -R); }
+      for (int j = 1; j <= N; j++) {
+        const double y = -R + j * h;
+        const int nx = cur ^ 1;
+        for (int i = 0; i <= N; i++) row[nx][i] = eq::gF(-R + i * h, y);
+        for (int i = 0; i <= N; i++) {
+          const double a = row[cur][i], b = row[nx][i];
+          if (eq::fin(a) && eq::fin(b) && ((a > 0) != (b > 0))) add(-R + i * h, y - h + h * a / (a - b));
+          if (i < N) { const double c = row[nx][i + 1]; if (eq::fin(b) && eq::fin(c) && ((b > 0) != (c > 0))) add(-R + i * h + h * b / (b - c), y); }
+        }
+        cur = nx;
+      }
+      if (bx1 < bx0) continue;  // на этом окне кривой нет
+      if (!rFirst) rFirst = R;
+      fx0 = bx0; fx1 = bx1; fy0 = by0; fy1 = by1;
+      if (fmax(fabs(bx0), fabs(bx1)) < 0.92 * R && fmax(fabs(by0), fabs(by1)) < 0.92 * R) { fits = true; break; }
+    }
+    if (fits) {
+      const double w = fmax(fx1 - fx0, 1e-6) * 1.15, hh = fmax(fy1 - fy0, 1e-6) * 1.15;
+      cx = 0.5 * (fx0 + fx1); cy = 0.5 * (fy0 + fy1);
+      sc = fmin((W - 1) / w, (H - 1) / hh);
+      return;
+    }
+    double half = rFirst ? rFirst * 8 : 10;      // кривая уходит в бесконечность - берём спокойное окно
+    if (half < 5) half = 5; else if (half > 20) half = 20;
+    cx = 0; cy = 0; sc = (W - 1) / (2 * half);
+  }
+};
+
 class Hub {
  public:
-  enum Item { FLAPPY, TETRIS, MARIO, AI, AIMEM, MODEL, NETTEST, FLIP, RGB, RGBPIN, BATSHOW, RESUME, VOLT, WIFI, DELETE, COUNT };
+  enum Item { FLAPPY, TETRIS, MARIO, AI, AIMEM, MODEL, NETTEST, SOLVE, GRAPH, FLIP, RGB, RGBPIN, BATSHOW, RESUME, VOLT, WIFI, DELETE, COUNT };
   struct Info { bool flip, rgb, pin, bat, aiOk; int bF, bT, bM; bool resume; };
   void open() { sel = 0; off = 0; osec = -1; }
   void move(int d) { sel = (sel + d + COUNT) % COUNT; }
   int selected() const { return sel; }
   void draw(Oled &o, const Info &in) const {
-    static const char *const TAB[3] = {"ИГРЫ", "НЕЙРО", "ОПЦИИ"};
-    static const uint8_t TX[3] = {0, 35, 76}, TW[3] = {34, 40, 52}, FIRST[3] = {FLAPPY, AI, FLIP}, CNT[3] = {3, 4, 8};
-    static const char *const LBL[COUNT] = {"Flappy Bird", "Tetris", "Super Mario", "Чат без памяти", "Чат с памятью", "Модель ИИ", "Проверка связи", "Поворот 180", "RGB подсветка", "Закреплять RGB", "Показ заряда", "Сохр. стр.", "Напряжение", "Настройки Wi-Fi", "Удалить файлы"};
+    static const char *const TAB[4] = {"ИГРЫ", "НЕЙРО", "МАТ", "ОПЦИИ"};
+    static const uint8_t TX[4] = {0, 31, 68, 93}, TW[4] = {30, 36, 24, 35}, FIRST[4] = {FLAPPY, AI, SOLVE, FLIP}, CNT[4] = {3, 4, 2, 8};
+    static const char *const LBL[COUNT] = {"Flappy Bird", "Tetris", "Super Mario", "Чат без памяти", "Чат с памятью", "Модель ИИ", "Проверка связи", "Решатель", "График", "Поворот 180", "RGB подсветка", "Закреплять RGB", "Показ заряда", "Сохр. стр.", "Напряжение", "Настройки Wi-Fi", "Удалить файлы"};
     static const uint8_t IC[COUNT][7] = {
       {0x1C, 0x3E, 0x7A, 0x7F, 0x3E, 0x1C, 0x00},  // птица
       {0x60, 0x60, 0x7E, 0x1E, 0x1E, 0x06, 0x06},  // фигуры
@@ -2882,6 +4809,8 @@ class Hub {
       {0x7F, 0x41, 0x5D, 0x41, 0x7F, 0x30, 0x20},  // облачко с памятью
       {0x5F, 0x00, 0x5F, 0x00, 0x5F, 0x00, 0x00},  // список моделей
       {0x3E, 0x41, 0x1C, 0x22, 0x08, 0x08, 0x00},  // проверка связи
+      {0x1F, 0x10, 0x10, 0x10, 0x50, 0x20, 0x00},  // корень (математика)
+      {0x41, 0x42, 0x44, 0x48, 0x50, 0x60, 0x7F},  // график
       {0x08, 0x1C, 0x3E, 0x00, 0x3E, 0x1C, 0x08},  // перевернуть
       {0x08, 0x2A, 0x1C, 0x77, 0x1C, 0x2A, 0x08},  // свет
       {0x1C, 0x22, 0x22, 0x7F, 0x77, 0x77, 0x7F},  // замок
@@ -2890,49 +4819,64 @@ class Hub {
       {0x0E, 0x1C, 0x38, 0x3E, 0x0E, 0x18, 0x20},  // молния
       {0x3E, 0x41, 0x1C, 0x22, 0x08, 0x08, 0x00},  // Wi-Fi
       {0x1C, 0x7F, 0x22, 0x2A, 0x2A, 0x22, 0x3E}}; // корзина
-    const int sec = sel <= MARIO ? 0 : sel <= NETTEST ? 1 : 2, VIS = 6;
+    const int sec = sel <= MARIO ? 0 : sel <= NETTEST ? 1 : sel <= GRAPH ? 2 : 3, VIS = 6;
     const int k = sel - FIRST[sec];
     if (sec != osec) { osec = sec; off = 0; }  // в разделе больше 6 пунктов - список прокручивается
     if (k < off) off = k; else if (k >= off + VIS) off = k - VIS + 1;
-    for (int t = 0; t < 3; t++) {  // вкладки разделов
+    for (int t = 0; t < 4; t++) {  // вкладки разделов
       int x = TX[t], w = TW[t], tx = x + (w - 6 * u8::length(TAB[t])) / 2;
-      if (t == sec) { o.rect(x + 1, 0, x + w - 2, 7, OLED_FILL); o.rect(x, 1, x + w - 1, 7, OLED_FILL); o.invertText(true); }
-      o.setCursor(tx, 0);
+      if (t == sec) { ro_rect(o, x + 1, 0, x + w - 2, 7, OLED_FILL); ro_rect(o, x, 1, x + w - 1, 7, OLED_FILL); o.setTextColor(BLACK, WHITE); }
+      ro_cur(o, tx, 0);
       o.print(TAB[t]);
-      o.invertText(false);
+      o.setTextColor(WHITE);
     }
-    o.rect(0, 11, 127, 11, OLED_FILL);
+    ro_rect(o, 0, 11, 127, 11, OLED_FILL);
     for (int j = 0; j < VIS && off + j < CNT[sec]; j++) {  // пункты раздела: страницы 2..7
       int it = FIRST[sec] + off + j, page = 2 + j, y = page * 8;
       bool s = it == sel;
       int col = s ? OLED_CLEAR : OLED_FILL;
-      if (s) { o.rect(1, y, 126, y + 7, OLED_FILL); o.rect(0, y + 1, 127, y + 6, OLED_FILL); o.invertText(true); }
-      for (int r = 0; r < 7; r++) for (int c = 0; c < 7; c++) if (IC[it][r] & (0x40 >> c)) o.dot(3 + c, y + r, col);
-      o.setCursor(14, page);
+      if (s) { ro_rect(o, 1, y, 126, y + 7, OLED_FILL); ro_rect(o, 0, y + 1, 127, y + 6, OLED_FILL); o.setTextColor(BLACK, WHITE); }
+      for (int r = 0; r < 7; r++) for (int c = 0; c < 7; c++) if (IC[it][r] & (0x40 >> c)) o.drawPixel(3 + c, y + r, col);
+      ro_cur(o, 14, page);
       o.print(LBL[it]);
       if (it <= MARIO) {  // рекорд справа
         char b[12];
         snprintf(b, sizeof b, "%d", it == FLAPPY ? in.bF : it == TETRIS ? in.bT : in.bM);
-        o.setCursor(124 - 6 * (int)strlen(b), page);
+        ro_cur(o, 124 - 6 * (int)strlen(b), page);
         o.print(b);
       }
-      o.invertText(false);
+      o.setTextColor(WHITE);
       if (it >= FLIP && it <= RESUME) {  // переключатель
         bool on = it == FLIP ? in.flip : it == RGB ? in.rgb : it == RGBPIN ? in.pin : it == BATSHOW ? in.bat : in.resume;
         int x0 = 111, ky = y + 2;
-        o.rect(x0 + 1, y, x0 + 11, y, col); o.rect(x0 + 1, y + 6, x0 + 11, y + 6, col);
-        o.rect(x0, y + 1, x0, y + 5, col); o.rect(x0 + 12, y + 1, x0 + 12, y + 5, col);
-        if (on) { o.rect(x0 + 1, y + 1, x0 + 11, y + 5, col); o.rect(x0 + 8, ky, x0 + 10, ky + 2, s ? OLED_FILL : OLED_CLEAR); }
-        else o.rect(x0 + 2, ky, x0 + 4, ky + 2, col);
+        ro_rect(o, x0 + 1, y, x0 + 11, y, col); ro_rect(o, x0 + 1, y + 6, x0 + 11, y + 6, col);
+        ro_rect(o, x0, y + 1, x0, y + 5, col); ro_rect(o, x0 + 12, y + 1, x0 + 12, y + 5, col);
+        if (on) { ro_rect(o, x0 + 1, y + 1, x0 + 11, y + 5, col); ro_rect(o, x0 + 8, ky, x0 + 10, ky + 2, s ? OLED_FILL : OLED_CLEAR); }
+        else ro_rect(o, x0 + 2, ky, x0 + 4, ky + 2, col);
       }
     }
-    if (CNT[sec] > VIS) o.rect(126, 16 + 48 * off / CNT[sec], 127, 16 + 48 * (off + VIS) / CNT[sec] - 1, OLED_FILL);  // полоса прокрутки
+    if (CNT[sec] > VIS) ro_rect(o, 126, 16 + 48 * off / CNT[sec], 127, 16 + 48 * (off + VIS) / CNT[sec] - 1, OLED_FILL);  // полоса прокрутки
   }
 
  private:
   int sel = 0;
   mutable int off = 0, osec = -1;
 };
+
+// Решатель уравнений берёт много стека: считаем в отдельной задаче (если не вышло создать - прямо здесь)
+struct EqJob { String (*fn)(const char *); const char *src; String out; volatile bool done; };
+static void eqTask(void *p) { EqJob *j = (EqJob *)p; j->out = j->fn(j->src); j->done = true; vTaskDelete(nullptr); }
+static String eqRun(String (*fn)(const char *), const char *src) {
+  EqJob j{fn, src, String(), false};
+  if (xTaskCreate(eqTask, "eq", 12288, &j, 1, nullptr) != pdPASS) return fn(src);
+  while (!j.done) delay(5);
+  return j.out;
+}
+static String eqSolve(const char *src) { return eqRun(eq::solve, src); }
+
+// Подсказка для ИИ: отвечать коротко и писать формулы в LaTeX-подмножестве, которое умеет рисовать библиотека razeOLED
+static const char AI_SYS[] = R"SYS(Ты помощник на маленьком OLED-экране 128x64. Отвечай кратко и по делу на языке вопроса, без эмодзи. Можно оформлять markdown: **жирный**, *курсив*, `код`, заголовки через #, списки через - . Таблицы и блоки кода ``` не используй.
+Любую математику и формулы пиши в LaTeX строго между одиночными знаками доллара, например $x=\frac{-b\pm\sqrt{D}}{2a}$ (не используй $$ и \( \)), каждая формула в одной строке. Разрешено только: \frac{a}{b}, \sqrt{x}, \sqrt[3]{x}, x^2, x^{n+1}, x_i, a_{12}, \sum_{i=1}^{n}, \prod, \int_a^b, \lim_{x\to0}, \log_2 x, \ln, \sin, \cos, \tan, \overline{AB}, \vec{a}, \left( ... \right), \text{слова}, греческие буквы (\alpha \beta \gamma \delta \pi \theta \lambda \mu \sigma \omega), символы \pm \cdot \times \div \neq \leq \geq \approx \to \Rightarrow \infty \in \cup \cap \angle. Не используй \begin, \end, \mathbb, \mathcal, \boxed, таблицы и окружения. Обычные числа и слова пиши без знаков доллара.)SYS";
 
 class App : public WebHooks {
  public:
@@ -2944,19 +4888,18 @@ class App : public WebHooks {
     up.begin(cfg::PIN_UP);
     down.begin(cfg::PIN_DOWN);
     ok.begin(cfg::PIN_OK);
-    Wire.begin(cfg::PIN_SDA, cfg::PIN_SCL);
-    Wire.setClock(400000);
-    oled.init();
-    oled.clear();
-    oled.update();
+    oled.setMonospace(true);  // моноширинный шрифт: 6 px на символ, 21 символ в строке
+    oled.setWrap(false);      // переносы строк делает сама программа
+    if (!oled.begin(cfg::PIN_SDA, cfg::PIN_SCL, 0x3C, 128, 64, 400000)) Serial.println("OLED не найден");
     if (!LittleFS.begin(true)) Serial.println("Ошибка LittleFS");
+    else if (LittleFS.exists(voice::PATH)) LittleFS.remove(voice::PATH);
     WiFi.mode(WIFI_OFF);
     web.setup();
     settings.load();
     rgbOn = settings.rgbBoot;
     files.openAt(settings.lastFile);
     restoreView();
-    oled.setContrast(settings.brightness);
+    oled.setBrightness(settings.brightness);
     applyOrientation();
     analogSetPinAttenuation(cfg::PIN_BAT, ADC_11db);
     battLoad();
@@ -2973,11 +4916,11 @@ class App : public WebHooks {
 
     rgbTick(now);
     if (dark && (up.stable || down.stable || ok.stable)) {  // пробуждение экрана (подсветка работала всё время)
-      dark = false; oled.setPower(true); justWoke = true; lastActivity = now; draw();
+      dark = false; oled.power(true); justWoke = true; lastActivity = now; draw();
     }
     if (web.active()) web.service();
     else if (!dark && settings.sleepEnabled && settings.sleepTimeoutMs() > 0 && now - lastActivity >= settings.sleepTimeoutMs()) {
-      if (rgbOn) { oled.setPower(false); dark = true; }  // со светодиодом лёгкий сон не используем - он бы замер
+      if (rgbOn) { oled.power(false); dark = true; }  // со светодиодом лёгкий сон не используем - он бы замер
       else enterLightSleep();
     }
 
@@ -3023,7 +4966,7 @@ class App : public WebHooks {
   void sleepChanged() override { lastActivity = millis(); }
 
  private:
-  enum State { ST_LIST, ST_VIEW, ST_WIFI, ST_CALC, ST_MARK, ST_CONFIRM, ST_FLAPPY, ST_TETRIS, ST_PROMPT, ST_MARIO, ST_AIKB, ST_HUB, ST_BATT, ST_WSET, ST_MODEL, ST_VIDEO, ST_MSRC, ST_AIPROV, ST_AIMOD, ST_PRESET, ST_WSCAN, ST_WCHOICE };
+  enum State { ST_LIST, ST_VIEW, ST_WIFI, ST_CALC, ST_MARK, ST_CONFIRM, ST_FLAPPY, ST_TETRIS, ST_PROMPT, ST_MARIO, ST_AIKB, ST_HUB, ST_BATT, ST_WSET, ST_MODEL, ST_VIDEO, ST_MSRC, ST_AIPROV, ST_AIMOD, ST_PRESET, ST_WSCAN, ST_WCHOICE, ST_GRAPH };
 
   Oled oled;
   Settings settings;
@@ -3034,12 +4977,15 @@ class App : public WebHooks {
   Tetris tetris;
   Mario mario;
   AiKeyboard kb;
+  Grapher graph;
+  char gFormula[96] = "";   // формула графика (для возврата к вводу)
+  bool viewToGraph = false;  // экран с текстом закрывается возвратом на график
   Hub hub;
   VideoPlayer video;
   bool aiAnswer = false, aiSaved = false;  // показан ответ ИИ / он уже сохранён в файлы
   bool backHub = false;  // запуск из меню 0000: выход возвращает в меню
   bool aiMem = false;  // чат с памятью истории
-  enum KbTarget { KT_CHAT, KT_AP_SSID, KT_AP_PASS, KT_STA_SSID, KT_STA_PASS, KT_MODEL_NEW };
+  enum KbTarget { KT_CHAT, KT_AP_SSID, KT_AP_PASS, KT_STA_SSID, KT_STA_PASS, KT_MODEL_NEW, KT_EQ, KT_GRAPH, KT_GVAL };
   KbTarget kbTarget = KT_CHAT;  // что вводим общей клавиатурой
   int wsetSel = 0, modelSel = 0, modelOff = 0, modelScroll = 0;
   uint32_t modelScrollAt = 0;
@@ -3085,7 +5031,7 @@ class App : public WebHooks {
   bool bothDone = false;
   int confirmSel = 1;  // 0 = Да, 1 = Нет
 
-  void applyOrientation() { oled.flipH(settings.leftHanded); oled.flipV(settings.leftHanded); }
+  void applyOrientation() { oled.flip(settings.leftHanded); }
 
   void draw() {
     oled.clear();
@@ -3110,8 +5056,9 @@ class App : public WebHooks {
       case ST_VIEW: case ST_PROMPT: reader.draw(oled); break;
       case ST_WIFI: drawWifiInfo(); break;
       case ST_CALC: calc.draw(oled); break;
+      case ST_GRAPH: graph.draw(oled); break;
     }
-    oled.update();
+    oled.display();
   }
 
   float battV = 0, battSaved = 0;  // battV - показываемое напряжение
@@ -3121,7 +5068,7 @@ class App : public WebHooks {
 
   // типовая кривая LiPo (350 мАч, небольшой ток): 3.5 В = 1%, 4.15 В = 100%
   static int battPercent(float v) {
-    static const float V[] = {3.50f, 3.61f, 3.69f, 3.73f, 3.77f, 3.80f, 3.84f, 3.87f, 3.95f, 4.02f, 4.08f, 4.15f};
+    static const float V[] = {3.20f, 3.35f, 3.45f, 3.52f, 3.58f, 3.63f, 3.68f, 3.73f, 3.79f, 3.86f, 3.93f, 4.0f};
     static const int P[] = {1, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
     const int N = sizeof V / sizeof V[0];
     if (v <= V[0]) return 1;
@@ -3166,31 +5113,31 @@ class App : public WebHooks {
   }
 
   void drawBattIcon(int x, int y) {  // 15x7: корпус 13 + носик 2
-    oled.rect(x, y, x + 12, y + 6, OLED_FILL);
-    oled.rect(x + 1, y + 1, x + 11, y + 5, OLED_CLEAR);
-    oled.rect(x + 13, y + 2, x + 14, y + 4, OLED_FILL);
+    ro_rect(oled, x, y, x + 12, y + 6, OLED_FILL);
+    ro_rect(oled, x + 1, y + 1, x + 11, y + 5, OLED_CLEAR);
+    ro_rect(oled, x + 13, y + 2, x + 14, y + 4, OLED_FILL);
     int w = (battPct * 9 + 50) / 100;
     if (battPct > 0 && w < 1) w = 1;
-    oled.rect(x + 2, y + 2, x + 1 + w, y + 4, OLED_FILL);
+    ro_rect(oled, x + 2, y + 2, x + 1 + w, y + 4, OLED_FILL);
   }
 
   void drawBattScreen() {
     char b[32];
-    oled.setCursor(0, 0); oled.print("Напряжение");
-    oled.rect(4, 14, 116, 38, OLED_FILL);    // корпус
-    oled.rect(6, 16, 114, 36, OLED_CLEAR);
-    oled.rect(117, 21, 121, 31, OLED_FILL);  // носик
+    ro_cur(oled, 0, 0); oled.print("Напряжение");
+    ro_rect(oled, 4, 14, 116, 38, OLED_FILL);    // корпус
+    ro_rect(oled, 6, 16, 114, 36, OLED_CLEAR);
+    ro_rect(oled, 117, 21, 121, 31, OLED_FILL);  // носик
     int w = battPct * 105 / 100;
     if (battPct > 0 && w < 1) w = 1;
-    if (w > 0) oled.rect(8, 18, 7 + w, 34, OLED_FILL);
-    if (battV < 1.0f) { oled.setCursor(31, 6); oled.print("нет данных"); }
+    if (w > 0) ro_rect(oled, 8, 18, 7 + w, 34, OLED_FILL);
+    if (battV < 1.0f) { ro_cur(oled, 31, 6); oled.print("нет данных"); }
     else {
       snprintf(b, sizeof b, "~%d мАч из %d", battPct * cfg::BAT_MAH / 100, cfg::BAT_MAH);
-      oled.setCursor((128 - 6 * u8::length(b)) / 2, 5); oled.print(b);
+      ro_cur(oled, (128 - 6 * u8::length(b)) / 2, 5); oled.print(b);
       snprintf(b, sizeof b, "%.2f В   %d%%", battV, battPct);
-      oled.setCursor((128 - 6 * u8::length(b)) / 2, 6); oled.print(b);
+      ro_cur(oled, (128 - 6 * u8::length(b)) / 2, 6); oled.print(b);
     }
-    oled.setCursor(0, 7); oled.print("ОК - назад");
+    ro_cur(oled, 0, 7); oled.print("ОК - назад");
   }
 
   // ---- настройки Wi-Fi: строфа 1 - точка доступа, строфа 2 - сеть для ИИ
@@ -3205,11 +5152,11 @@ class App : public WebHooks {
       const int hp = g * 4;
 
       // Заголовок без инверсии
-      oled.setCursor((128 - 6 * u8::length(H[g])) / 2, hp);
+      ro_cur(oled, (128 - 6 * u8::length(H[g])) / 2, hp);
       oled.print(H[g]);
 
       // Разделительная линия под заголовком
-      oled.line(0, hp * 8 + 7, 127, hp * 8 + 7);
+      oled.drawLine(0, hp * 8 + 7, 127, hp * 8 + 7);
 
       for (int r = 0; r < 2; r++) {
         const int i = g * 2 + r;
@@ -3229,13 +5176,13 @@ class App : public WebHooks {
 
         // Выделение выбранного поля оставляем инверсией
         if (i == wsetSel) {
-          oled.rect(0, page * 8, 127, page * 8 + 7, OLED_FILL);
-          oled.invertText(true);
+          ro_rect(oled, 0, page * 8, 127, page * 8 + 7, OLED_FILL);
+          oled.setTextColor(BLACK, WHITE);
         }
 
-        oled.setCursor(2, page);
+        ro_cur(oled, 2, page);
         oled.print(b);
-        oled.invertText(false);
+        oled.setTextColor(WHITE);
       }
     }
   }
@@ -3243,11 +5190,11 @@ class App : public WebHooks {
   // ---- выбор модели ИИ: * - активная, последняя строка - ввод новой
   void drawModel() {
     // Заголовок без инверсии
-    oled.setCursor(37, 0);
+    ro_cur(oled, 37, 0);
     oled.print("МОДЕЛЬ ИИ");
 
     // Разделительная линия под заголовком
-    oled.line(0, 7, 127, 7);
+    oled.drawLine(0, 7, 127, 7);
 
     const int cnt = settings.nModels + 1;
 
@@ -3270,17 +5217,17 @@ class App : public WebHooks {
 
       // Инверсия только выбранной модели
       if (i == modelSel) {
-        oled.rect(0, page * 8, 127, page * 8 + 7, OLED_FILL);
-        oled.invertText(true);
+        ro_rect(oled, 0, page * 8, 127, page * 8 + 7, OLED_FILL);
+        oled.setTextColor(BLACK, WHITE);
       }
 
-      oled.setCursor(2, page);
+      ro_cur(oled, 2, page);
       oled.print(b);
-      oled.invertText(false);
+      oled.setTextColor(WHITE);
     }
 
     if (cnt > 6)
-      oled.rect(126, 8 + 48 * modelOff / cnt,
+      ro_rect(oled, 126, 8 + 48 * modelOff / cnt,
                 127, 8 + 48 * (modelOff + 6) / cnt - 1, OLED_FILL);
   }
 
@@ -3298,49 +5245,44 @@ class App : public WebHooks {
       {0x08, 0x08, 0x1C, 0x7F, 0x1C, 0x08, 0x08},  // искра
       {0x5F, 0x00, 0x5F, 0x00, 0x5F, 0x00, 0x00},  // список
       {0x00, 0x08, 0x08, 0x3E, 0x08, 0x08, 0x00}}; // плюс
-    oled.rect(1, 0, 126, 7, OLED_FILL); oled.rect(0, 1, 127, 7, OLED_FILL);  // плашка-заголовок
-    oled.invertText(true);
-    oled.setCursor(37, 0); oled.print("МОДЕЛЬ ИИ");
-    oled.invertText(false);
+    ro_rect(oled, 1, 0, 126, 7, OLED_FILL); ro_rect(oled, 0, 1, 127, 7, OLED_FILL);  // плашка-заголовок
+    oled.setTextColor(BLACK, WHITE);
+    ro_cur(oled, 37, 0); oled.print("МОДЕЛЬ ИИ");
+    oled.setTextColor(WHITE);
     for (int i = 0; i < 3; i++) {
       const int page = 2 + i, y = page * 8, col = i == srcSel ? OLED_CLEAR : OLED_FILL;
-      if (i == srcSel) { oled.rect(1, y, 126, y + 7, OLED_FILL); oled.rect(0, y + 1, 127, y + 6, OLED_FILL); oled.invertText(true); }
-      for (int r = 0; r < 7; r++) for (int c = 0; c < 7; c++) if (IC[i][r] & (0x40 >> c)) oled.dot(4 + c, y + r, col);
-      oled.setCursor(16, page); oled.print(L[i]);
+      if (i == srcSel) { ro_rect(oled, 1, y, 126, y + 7, OLED_FILL); ro_rect(oled, 0, y + 1, 127, y + 6, OLED_FILL); oled.setTextColor(BLACK, WHITE); }
+      for (int r = 0; r < 7; r++) for (int c = 0; c < 7; c++) if (IC[i][r] & (0x40 >> c)) oled.drawPixel(4 + c, y + r, col);
+      ro_cur(oled, 16, page); oled.print(L[i]);
       if (i < 2) {  // сколько вариантов внутри
         char n[8];
         snprintf(n, sizeof n, "%d", i == 0 ? cat::NP : settings.nModels);
-        oled.setCursor(112 - 6 * (int)strlen(n), page); oled.print(n);
+        ro_cur(oled, 112 - 6 * (int)strlen(n), page); oled.print(n);
       }
-      for (int d = 0; d < 4; d++) { oled.dot(118 + d, y + d, col); oled.dot(118 + d, y + 6 - d, col); }  // стрелка ">"
-      oled.invertText(false);
+      for (int d = 0; d < 4; d++) { oled.drawPixel(118 + d, y + d, col); oled.drawPixel(118 + d, y + 6 - d, col); }  // стрелка ">"
+      oled.setTextColor(WHITE);
     }
-    for (int x = 0; x < 128; x += 2) oled.dot(x, 44, OLED_FILL);  // пунктир-разделитель
+    for (int x = 0; x < 128; x += 2) oled.drawPixel(x, 44, OLED_FILL);  // пунктир-разделитель
     char v[48], lp[112], t[24];
     curLabel(v, sizeof v);
     const int len = u8::length(v);
     if (len > 21) { snprintf(lp, sizeof lp, "%s    %s", v, v); u8::copy(t, sizeof t, lp, modelScroll % (len + 4), 21); }  // бегущая строка
     else strlcpy(t, v, sizeof t);
-    oled.setCursor(0, 6); oled.print("Сейчас:");
-    oled.setCursor(0, 7); oled.print(uiMsg ? uiMsg : t);
+    ro_cur(oled, 0, 6); oled.print("Сейчас:");
+    ro_cur(oled, 0, 7); oled.print(uiMsg ? uiMsg : t);
   }
 
   // значок в формате Adafruit: строками, старший бит слева, строка добивается до целых байт (48 px = 6 байт)
-  void drawIcon(int x0, int y0, const uint8_t *bm, int w, int h) {
-    const int bpr = (w + 7) / 8;
-    for (int y = 0; y < h; y++)
-      for (int x = 0; x < w; x++)
-        if (pgm_read_byte(bm + y * bpr + x / 8) & (0x80 >> (x & 7))) oled.dot(x0 + x, y0 + y, 1);
-  }
+  void drawIcon(int x0, int y0, const uint8_t *bm, int w, int h) { oled.drawBitmap(x0, y0, bm, w, h); }
 
   void aiIcon(int p) {  // значок 48x48 слева, подпись и точки-индикатор под ним
     const cat::P &pr = cat::PROV[p];
     if (pr.icon) drawIcon(2, 0, pr.icon, 48, 48);
-    else oled.rect(2, 0, 49, 47, OLED_STROKE);
-    oled.setCursor((52 - 6 * u8::length(pr.name)) / 2, 6); oled.print(pr.name);
+    else ro_rect(oled, 2, 0, 49, 47, OLED_STROKE);
+    ro_cur(oled, (52 - 6 * u8::length(pr.name)) / 2, 6); oled.print(pr.name);
     for (int i = 0; i < cat::NP; i++) {
       const int x = 8 + i * 8;
-      if (i == p) oled.rect(x, 58, x + 3, 61, OLED_FILL); else oled.rect(x + 1, 59, x + 2, 60, OLED_FILL);
+      if (i == p) ro_rect(oled, x, 58, x + 3, 61, OLED_FILL); else ro_rect(oled, x + 1, 59, x + 2, 60, OLED_FILL);
     }
   }
 
@@ -3352,20 +5294,20 @@ class App : public WebHooks {
     const cat::M *cm = cat::find(settings.model, &p);
     const bool mine = p == provSel && cm;  // выбран именно этот ИИ: показываем выбранную модель, иначе рекомендуемую
     const char *nm = mine ? cm->name : pr.m[0].name;
-    oled.setCursor(54, 1); oled.print(mine ? "Выбрано:" : "Рекоменд.:");
-    u8::copy(a, sizeof a, nm, 0, 12); oled.setCursor(54, 2); oled.print(a);
-    if (u8::length(nm) > 12) { u8::copy(a, sizeof a, nm, 12, 12); oled.setCursor(54, 3); oled.print(a); }
-    snprintf(a, sizeof a, "Моделей: %d", cat::cnt(pr)); oled.setCursor(54, 5); oled.print(a);  // всегда на одной высоте, как бы ни была длинна подпись модели
-    if (mine) { oled.setCursor(54, 7); oled.print("* ваш выбор"); }  // в самом низу
+    ro_cur(oled, 54, 1); oled.print(mine ? "Выбрано:" : "Рекоменд.:");
+    u8::copy(a, sizeof a, nm, 0, 12); ro_cur(oled, 54, 2); oled.print(a);
+    if (u8::length(nm) > 12) { u8::copy(a, sizeof a, nm, 12, 12); ro_cur(oled, 54, 3); oled.print(a); }
+    snprintf(a, sizeof a, "Моделей: %d", cat::cnt(pr)); ro_cur(oled, 54, 5); oled.print(a);  // всегда на одной высоте, как бы ни была длинна подпись модели
+    if (mine) { ro_cur(oled, 54, 7); oled.print("* ваш выбор"); }  // в самом низу
   }
 
   void drawAiMod() {
     aiIcon(provSel);
     const cat::P &pr = cat::PROV[provSel];
-    oled.rect(52, 0, 127, 7, OLED_FILL);
-    oled.invertText(true);
-    oled.setCursor(72, 0); oled.print("МОДЕЛИ");
-    oled.invertText(false);
+    ro_rect(oled, 52, 0, 127, 7, OLED_FILL);
+    oled.setTextColor(BLACK, WHITE);
+    ro_cur(oled, 72, 0); oled.print("МОДЕЛИ");
+    oled.setTextColor(WHITE);
     for (int j = 0; j < 6 && aiModOff + j < cat::cnt(pr); j++) {
       const int k = aiModOff + j, page = 1 + j;
       const cat::M &m = cat::at(pr, k);
@@ -3377,11 +5319,11 @@ class App : public WebHooks {
         u8::copy(v, sizeof v, lp, modelScroll % (u8::length(m.name) + 4), 11);
       } else u8::copy(v, sizeof v, m.name, 0, 11);
       snprintf(b, sizeof b, "%c%s", mark, v);
-      if (k == aiModSel) { oled.rect(52, page * 8, 127, page * 8 + 7, OLED_FILL); oled.invertText(true); }
-      oled.setCursor(54, page); oled.print(b);
-      oled.invertText(false);
+      if (k == aiModSel) { ro_rect(oled, 52, page * 8, 127, page * 8 + 7, OLED_FILL); oled.setTextColor(BLACK, WHITE); }
+      ro_cur(oled, 54, page); oled.print(b);
+      oled.setTextColor(WHITE);
     }
-    oled.setCursor(54, 7); oled.print(uiMsg ? uiMsg : "*акт +реком");
+    ro_cur(oled, 54, 7); oled.print(uiMsg ? uiMsg : "*акт +реком");
   }
 
   void aiModMove(int d) {
@@ -3420,13 +5362,13 @@ class App : public WebHooks {
   }
 
   void drawWchoice() {
-    oled.setCursor(10, 1); oled.print("Сеть для ИИ");
+    ro_cur(oled, 10, 1); oled.print("Сеть для ИИ");
     static const char *const L[2] = {"Написать самому", "Сканировать"};
     for (int i = 0; i < 2; i++) {
       const int page = 3 + i, y = page * 8;
-      if (i == wchSel) { oled.rect(1, y, 126, y + 7, OLED_FILL); oled.rect(0, y + 1, 127, y + 6, OLED_FILL); oled.invertText(true); }
-      oled.setCursor(10, page); oled.print(L[i]);
-      oled.invertText(false);
+      if (i == wchSel) { ro_rect(oled, 1, y, 126, y + 7, OLED_FILL); ro_rect(oled, 0, y + 1, 127, y + 6, OLED_FILL); oled.setTextColor(BLACK, WHITE); }
+      ro_cur(oled, 10, page); oled.print(L[i]);
+      oled.setTextColor(WHITE);
     }
   }
 
@@ -3442,7 +5384,7 @@ class App : public WebHooks {
     const int cnt = nNets + 1;
     for (int j = 0; j < 8 && scanOff + j < cnt; j++) {
       const int i = scanOff + j, page = j, y = page * 8, col = i == scanSel ? OLED_CLEAR : OLED_FILL;
-      if (i == scanSel) { oled.rect(1, y, 126, y + 7, OLED_FILL); oled.rect(0, y + 1, 127, y + 6, OLED_FILL); oled.invertText(true); }
+      if (i == scanSel) { ro_rect(oled, 1, y, 126, y + 7, OLED_FILL); ro_rect(oled, 0, y + 1, 127, y + 6, OLED_FILL); oled.setTextColor(BLACK, WHITE); }
       char v[40];
       if (i < nNets) {
         const Net &n = nets[i];
@@ -3451,23 +5393,23 @@ class App : public WebHooks {
           snprintf(lp, sizeof lp, "%s    %s", n.ssid, n.ssid);
           u8::copy(v, sizeof v, lp, modelScroll % (u8::length(n.ssid) + 4), 17);
         } else u8::copy(v, sizeof v, n.ssid, 0, 17);
-        oled.setCursor(3, page); oled.print(v);
-        if (!strcmp(n.ssid, settings.staSsid)) { oled.setCursor(108, page); oled.print("*"); }  // сейчас выбрана
-        if (!n.open) for (int r = 0; r < 7; r++) for (int c = 0; c < 5; c++) if (LOCK[r] & (0x10 >> c)) oled.dot(118 + c, y + r, col);  // сеть с паролем
+        ro_cur(oled, 3, page); oled.print(v);
+        if (!strcmp(n.ssid, settings.staSsid)) { ro_cur(oled, 108, page); oled.print("*"); }  // сейчас выбрана
+        if (!n.open) for (int r = 0; r < 7; r++) for (int c = 0; c < 5; c++) if (LOCK[r] & (0x10 >> c)) oled.drawPixel(118 + c, y + r, col);  // сеть с паролем
       } else {
-        for (int k = 0; k < 7; k++) { oled.dot(3 + k, y + 3, col); oled.dot(6, y + k, col); }  // плюс
-        oled.setCursor(12, page); oled.print("Ввести вручную");
+        for (int k = 0; k < 7; k++) { oled.drawPixel(3 + k, y + 3, col); oled.drawPixel(6, y + k, col); }  // плюс
+        ro_cur(oled, 12, page); oled.print("Ввести вручную");
       }
-      oled.invertText(false);
+      oled.setTextColor(WHITE);
     }
-    if (cnt > 8) oled.rect(126, 64 * scanOff / cnt, 127, 64 * (scanOff + 8) / cnt - 1, OLED_FILL);
+    if (cnt > 8) ro_rect(oled, 126, 64 * scanOff / cnt, 127, 64 * (scanOff + 8) / cnt - 1, OLED_FILL);
   }
 
   void drawPreset() {  // список на весь экран: 8 строк
     if (!settings.nPresets) {
-      oled.setCursor(0, 3); oled.print("Список пуст.");
-      oled.setCursor(0, 4); oled.print("Добавьте заготовки в");
-      oled.setCursor(0, 5); oled.print("веб-настройках.");
+      ro_cur(oled, 0, 3); oled.print("Список пуст.");
+      ro_cur(oled, 0, 4); oled.print("Добавьте заготовки в");
+      ro_cur(oled, 0, 5); oled.print("веб-настройках.");
       return;
     }
     for (int j = 0; j < 8 && presetOff + j < settings.nPresets; j++) {
@@ -3479,11 +5421,11 @@ class App : public WebHooks {
         snprintf(lp, sizeof lp, "%s    %s", t, t);
         u8::copy(v, sizeof v, lp, modelScroll % (u8::length(t) + 4), 20);
       } else u8::copy(v, sizeof v, t, 0, 20);
-      if (i == presetSel) { oled.rect(0, page * 8, 127, page * 8 + 7, OLED_FILL); oled.invertText(true); }
-      oled.setCursor(4, page); oled.print(v);
-      oled.invertText(false);
+      if (i == presetSel) { ro_rect(oled, 0, page * 8, 127, page * 8 + 7, OLED_FILL); oled.setTextColor(BLACK, WHITE); }
+      ro_cur(oled, 4, page); oled.print(v);
+      oled.setTextColor(WHITE);
     }
-    if (settings.nPresets > 8) oled.rect(126, 64 * presetOff / settings.nPresets, 127, 64 * (presetOff + 8) / settings.nPresets - 1, OLED_FILL);  // полоса прокрутки
+    if (settings.nPresets > 8) ro_rect(oled, 126, 64 * presetOff / settings.nPresets, 127, 64 * (presetOff + 8) / settings.nPresets - 1, OLED_FILL);  // полоса прокрутки
   }
 
   void presetMove(int d) {
@@ -3524,12 +5466,12 @@ class App : public WebHooks {
 
   void drawConfirm() {
     char b[40];
-    oled.setCursor(0, 0); oled.print("Все выделенные только");
-    oled.setCursor(0, 1); oled.print("что файлы вы хотите");
+    ro_cur(oled, 0, 0); oled.print("Все выделенные только");
+    ro_cur(oled, 0, 1); oled.print("что файлы вы хотите");
     snprintf(b, sizeof b, "удалить? (%d шт.)", files.markCount());
-    oled.setCursor(0, 2); oled.print(b);
-    oled.setCursor(0, 5); oled.print(confirmSel == 0 ? "> Да" : "  Да");
-    oled.setCursor(0, 6); oled.print(confirmSel == 1 ? "> Нет" : "  Нет");
+    ro_cur(oled, 0, 2); oled.print(b);
+    ro_cur(oled, 0, 5); oled.print(confirmSel == 0 ? "> Да" : "  Да");
+    ro_cur(oled, 0, 6); oled.print(confirmSel == 1 ? "> Нет" : "  Нет");
   }
 
   void deleteMarked() {
@@ -3563,6 +5505,8 @@ class App : public WebHooks {
         break;
       case Hub::MODEL: srcSel = 0; modelScroll = 0; modelScrollAt = millis(); uiMsg = nullptr; state = ST_MSRC; break;
       case Hub::NETTEST: netTest(); break;
+      case Hub::GRAPH: kbTarget = KT_GRAPH; kb.editMath(gFormula, 80, "y=x^2-3"); state = ST_AIKB; break;  // график: ввод формулы
+      case Hub::SOLVE: kbTarget = KT_EQ; kb.editMath("", 80, "x2-5x+6<0"); state = ST_AIKB; break;  // математика: ввод уравнения (математическая клавиатура)
       case Hub::RESUME: settings.resume = !settings.resume; settings.touch(millis()); break;
       case Hub::BATSHOW: settings.batShow = !settings.batShow; settings.touch(millis()); break;
       case Hub::WIFI: wsetSel = 0; uiMsg = nullptr; state = ST_WSET; break;
@@ -3588,18 +5532,18 @@ class App : public WebHooks {
   void drawWifiInfo() {
     char b[64];
     snprintf(b, sizeof b, "WiFi: %s", settings.ssid);
-    oled.setCursor(0, 0); oled.print(b);
+    ro_cur(oled, 0, 0); oled.print(b);
     const IPAddress &ip = web.ip();
     snprintf(b, sizeof b, "IP: %d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
-    oled.setCursor(0, 2); oled.print(b);
+    ro_cur(oled, 0, 2); oled.print(b);
     snprintf(b, sizeof b, "Pass: %s", settings.pass[0] ? settings.pass : "None");
-    oled.setCursor(0, 4); oled.print(b);
+    ro_cur(oled, 0, 4); oled.print(b);
     snprintf(b, sizeof b, "Яркость: %d", settings.brightness);
-    oled.setCursor(0, 6); oled.print(b);
+    ro_cur(oled, 0, 6); oled.print(b);
   }
 
   void enterLightSleep() {
-    oled.setPower(false);
+    oled.power(false);
     gpio_wakeup_enable((gpio_num_t)cfg::PIN_UP, GPIO_INTR_LOW_LEVEL);
     gpio_wakeup_enable((gpio_num_t)cfg::PIN_DOWN, GPIO_INTR_LOW_LEVEL);
     gpio_wakeup_enable((gpio_num_t)cfg::PIN_OK, GPIO_INTR_LOW_LEVEL); 
@@ -3607,7 +5551,7 @@ class App : public WebHooks {
     esp_light_sleep_start();
     justWoke = true;  
     lastActivity = millis();
-    oled.setPower(true);
+    oled.power(true);
     draw();
   }
 
@@ -3621,7 +5565,7 @@ class App : public WebHooks {
     bool anyHeld = up.stable || down.stable || ok.stable;
     bool anyPressed = up.pressed || down.pressed || ok.pressed;
     if (justWoke) { if (!anyHeld) justWoke = false; return; }
-    if (state == ST_TETRIS) tetris.fast = up.stable && down.stable;
+    if (state == ST_TETRIS) tetris.fast = ok.stable && ok.longFired;  // ускорение падения - пока удерживается ОК (после долгого нажатия)
     if (anyHeld || anyPressed || up.repeat || down.repeat) lastActivity = now;
 
     if (state == ST_FLAPPY || state == ST_TETRIS || state == ST_MARIO) {  // во всех играх: все кнопки вместе 1 с - выход
@@ -3769,15 +5713,33 @@ class App : public WebHooks {
       }
       return;
     }
+    if (state == ST_GRAPH) {  // график: ▲/▼ - масштаб, зажать ▲ - к формуле, зажать ▼ - значение x или y, ОК - автомасштаб, зажать ОК - выход
+      Button &nu = settings.leftHanded ? down : up, &nd = settings.leftHanded ? up : down;
+      if (ok.longPress) { state = exitTarget(); draw(); return; }
+      if (nu.released && !nu.longFired) { graph.zoom(1); draw(); }    // нажатие ▲ - приблизить, ▼ - отдалить
+      if (nd.released && !nd.longFired) { graph.zoom(-1); draw(); }
+      if (nu.longPress) { kbTarget = KT_GRAPH; kb.editMath(gFormula, 80, "y=x^2-3"); state = ST_AIKB; draw(); }   // зажать ▲ - к формуле
+      if (nd.longPress) { kbTarget = KT_GVAL; kb.editMath("", 30, "x=2 или y=4"); state = ST_AIKB; draw(); }      // зажать ▼ - значение x или y
+      if (ok.released && !ok.longFired) { graph.reset(); draw(); }
+      return;
+    }
     if (state == ST_AIKB) {  // клавиатура ИИ: ▲▼ выбор, ОК ввод, зажать ОК - выход
       Button &nu = settings.leftHanded ? down : up, &nd = settings.leftHanded ? up : down;
       if (ok.longPress) {  // зажать ОК: на клавише - отмена выбора (назад к строкам), на выборе строки - выход из ИИ
         if (kb.back()) draw();
-        else { state = kbTarget == KT_CHAT ? exitTarget() : kbTarget == KT_MODEL_NEW ? (kbBackSrc ? ST_MSRC : ST_MODEL) : ST_WSET; draw(); }
+        else { state = kbTarget == KT_CHAT || kbTarget == KT_EQ || kbTarget == KT_GRAPH ? exitTarget() : kbTarget == KT_GVAL ? ST_GRAPH : kbTarget == KT_MODEL_NEW ? (kbBackSrc ? ST_MSRC : ST_MODEL) : ST_WSET; draw(); }
         return;
       }
       AiKeyboard::Res r = kb.handle(nu.pressed || nu.repeat, nd.pressed || nd.repeat, ok.released && !ok.longFired);
-      if (r == AiKeyboard::SEND) { if (kbTarget == KT_CHAT) aiAsk(kb.query()); else kbCommit(); lastActivity = millis(); draw(); }
+      if (r == AiKeyboard::SEND) { if (kbTarget == KT_CHAT) aiAsk(kb.query()); else if (kbTarget == KT_EQ) showText("Решение", eqSolve(kb.query()), true);
+        else if (kbTarget == KT_GRAPH) {
+          const char *ge = nullptr;
+          if (eq::gSet(kb.query(), ge)) { strlcpy(gFormula, kb.query(), sizeof gFormula); graph.reset(); state = ST_GRAPH; }
+          else showText("График", String(ge) + "\nПримеры: y=x^2-3\nx^2+y^2=25", true);
+        }
+        else if (kbTarget == KT_GVAL) { const String b = eqRun(eq::gQuery, kb.query()); graph.setMarks(); showText("Координаты", b, false); viewToGraph = true; }
+        else kbCommit(); lastActivity = millis(); draw(); }
+      else if (r == AiKeyboard::VOICE) { voiceInput(); lastActivity = millis(); draw(); }
       else if (r == AiKeyboard::PRESET) { presetSel = 0; presetOff = 0; modelScroll = 0; modelScrollAt = millis(); state = ST_PRESET; draw(); }
       else if (r == AiKeyboard::REDRAW) draw();
       return;
@@ -3807,7 +5769,7 @@ class App : public WebHooks {
         }
         return;
       }
-      if (state == ST_TETRIS) {  // в тетрисе обе кнопки = ускорение падения в 3 раза
+      if (state == ST_TETRIS) {  // в тетрисе обе кнопки вместе - без ускорения (ускорение - удержание ОК)
         if (!bothHeld) { bothHeld = true; tetris.chordStart(now); }
         return;
       }
@@ -3848,7 +5810,9 @@ class App : public WebHooks {
         if (reader.bar && ok.longPress) { state = exitTarget(); draw(); break; }  // ИИ: зажать ОК - выход
         if (ok.released && !ok.longFired) {
           if (!reader.bar) { settings.lastOpen = false; settings.touch(now); }  // файл закрыт - при включении не открывать
-          state = reader.bar ? (aiView ? ST_AIKB : exitTarget()) : ST_LIST; draw();
+          if (reader.bar && viewToGraph) { viewToGraph = false; state = ST_GRAPH; }
+          else state = reader.bar ? (aiView ? ST_AIKB : exitTarget()) : ST_LIST;
+          draw();
         }
         break;
       case ST_VIDEO:  // ОК - пауза, ▲ - сначала, ▼ - полоса прогресса, зажать ОК - выход
@@ -3927,19 +5891,20 @@ class App : public WebHooks {
   // ---- ИИ: ProxyAPI (OpenAI-совместимый /chat/completions)
   void drawStatus(const char *a, const char *b, int step) {
     oled.clear();
-    oled.rect(6, 12, 121, 51, OLED_STROKE);
-    oled.setCursor((128 - u8::length(a) * 6) / 2, 2); oled.print(a);
-    oled.setCursor((128 - u8::length(b) * 6) / 2, 3); oled.print(b);
-    for (int i = 0; i < 3; i++) oled.rect(49 + i * 10, 38, 52 + i * 10, 41, i == step % 3 ? OLED_FILL : OLED_STROKE);
-    oled.update();
+    ro_rect(oled, 6, 12, 121, 51, OLED_STROKE);
+    ro_cur(oled, (128 - u8::length(a) * 6) / 2, 2); oled.print(a);
+    ro_cur(oled, (128 - u8::length(b) * 6) / 2, 3); oled.print(b);
+    for (int i = 0; i < 3; i++) ro_rect(oled, 49 + i * 10, 38, 52 + i * 10, 41, i == step % 3 ? OLED_FILL : OLED_STROKE);
+    oled.display();
   }
 
   // ответ/ошибка/уведомление: пишем во временный файл и показываем читалкой (листание страниц как в шпаргалках)
-  void showText(const char *title, const String &body, bool backToKb) {
+  void showText(const char *title, const String &body, bool backToKb, bool md = false) {
     aiAnswer = false;
+    viewToGraph = false;
     File f = LittleFS.open(cfg::AI_PATH, "w");
     if (f) { f.print(title); f.print('\n'); f.print(body); f.close(); }
-    reader.openText(cfg::AI_PATH);
+    reader.openText(cfg::AI_PATH, md);
     reader.bar = true;  // полоса прокрутки справа
     aiView = backToKb;
     state = ST_VIEW;
@@ -3969,7 +5934,7 @@ class App : public WebHooks {
     if (!base) strlcpy(title, "Ответ от ИИ", cap);
     else snprintf(title, cap, "Ответ от ИИ (%d)", maxN + 1);
     char path[32];
-    snprintf(path, sizeof path, "/d_%lu.txt", maxId + 1);
+    snprintf(path, sizeof path, "/d_%lu.md", maxId + 1);  // .md - при открытии markdown снова красиво отображается
     File out = LittleFS.open(path, "w");
     if (!out) { in.close(); return false; }
     out.print(title);
@@ -4011,6 +5976,134 @@ class App : public WebHooks {
     while (aiHistN > 1 && aiHistBytes() > cfg::AI_HIST_BYTES) aiHistDropOldest();
   }
 
+  bool buttonDown() const { return !digitalRead(cfg::PIN_UP) || !digitalRead(cfg::PIN_DOWN) || !digitalRead(cfg::PIN_OK); }
+
+  // Wi-Fi и (по возможности) точное время для проверки сертификата. false - отмена или ошибка (экран уже показан)
+  bool connectProxy(bool apWas, const char *errorTitle, bool &timeOk) {
+    drawStatus("Подключение", "к Wi-Fi", 0);
+    WiFi.mode(apWas ? WIFI_AP_STA : WIFI_STA);
+    WiFi.begin(settings.staSsid, settings.staPass[0] ? settings.staPass : nullptr);
+    uint32_t t0 = millis(), tDot = t0;
+    int step = 0;
+    bool cancel = false;
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
+      delay(50);
+      if (millis() - tDot >= 300) { tDot = millis(); drawStatus("Подключение", "к Wi-Fi", ++step); }
+      if (buttonDown()) { cancel = true; break; }
+    }
+    if (cancel || WiFi.status() != WL_CONNECTED) {
+      aiDisconnect(apWas);
+      justWoke = true;
+      if (!cancel) showText(errorTitle, String("Не удалось подключиться к сети \"") + settings.staSsid + "\". Проверьте имя и пароль в настройках Wi-Fi.", true);
+      return false;
+    }
+    WiFi.setSleep(false);  // энергосбережение Wi-Fi обрывает долгую отправку и даёт ошибки -3/-11
+    constexpr time_t EARLIEST = 1704067200;
+    timeOk = time(nullptr) >= EARLIEST;
+    if (!timeOk) {
+      drawStatus("Синхронизация", "времени", 1);
+      configTime(0, 0, "time.cloudflare.com", "pool.ntp.org");
+      t0 = millis();
+      while (time(nullptr) < EARLIEST && millis() - t0 < 8000) {
+        if (buttonDown()) { aiDisconnect(apWas); justWoke = true; return false; }
+        delay(40);
+      }
+      timeOk = time(nullptr) >= EARLIEST;  // без времени работаем без проверки сертификата, а не падаем
+    }
+    return true;
+  }
+
+  // ---- голосовой ввод (INMP441 -> файл на LittleFS -> распознавание -> текст в конец строки). ОК - стоп, ▲/▼ - отмена
+  void voiceInput() {
+    const char *title = "Микрофон";
+    if (!settings.aiReady()) { showText(title, "Настройте Wi-Fi для ИИ и API-ключ.", true); return; }
+    if (!psramFound()) { showText(title, "PSRAM не найдена. Включите PSRAM в настройках платы (OPI/QSPI).", true); return; }
+    const bool defHost = !settings.sttEndpoint[0] && !settings.endpoint[0];
+    String url = settings.sttEndpoint[0] ? settings.sttEndpoint : settings.endpoint[0] ? settings.endpoint : "https://api.proxyapi.ru/v1/chat/completions";
+    const int ci = url.indexOf("/chat/completions");
+    if (ci >= 0) url = url.substring(0, ci) + "/audio/transcriptions";
+    const char *model = settings.sttModel[0] ? settings.sttModel : defHost ? "openai/whisper-large-v3" : "whisper-large-v3";
+    while (!digitalRead(cfg::PIN_OK)) delay(10);
+
+    voice::Capture capture;
+    const char *error = capture.begin(cfg::PIN_MIC_SCK, cfg::PIN_MIC_WS, cfg::PIN_MIC_SD, model);
+    if (error) { showText(title, error, true); return; }
+    drawStatus("Микрофон", "Подготовка", 0);
+    uint32_t started = millis();
+    while (millis() - started < 260) {  // разгон микрофона, звук не пишем
+      error = capture.sample(false);
+      if (error) { showText(title, error, true); return; }
+    }
+    started = millis();
+    int sec = -1;
+    bool cancel = false;
+    while (millis() - started < voice::MAX_MS) {
+      error = capture.sample(true);
+      if (error) { showText(title, error, true); return; }
+      const int s2 = (millis() - started) / 1000;
+      if (s2 != sec) { sec = s2; char l2[24]; snprintf(l2, sizeof l2, "ОК-стоп %d/%dс", sec, (int)(voice::MAX_MS / 1000)); drawStatus("Говорите", l2, 0); }
+      if (!digitalRead(cfg::PIN_UP) || !digitalRead(cfg::PIN_DOWN)) { cancel = true; break; }
+      if (!digitalRead(cfg::PIN_OK)) break;
+    }
+    uint32_t w0 = millis();
+    while (buttonDown() && millis() - w0 < 5000) delay(20);
+    justWoke = true;
+    if (cancel) return;
+    error = capture.finish();
+    if (error) { showText(title, error, true); return; }
+    delay(35);
+
+    const bool apWas = web.active();
+    bool timeOk = false;
+    if (!connectProxy(apWas, title, timeOk)) return;
+    while (aiHistN && ESP.getMaxAllocHeap() < 50000) aiHistDropOldest();
+    if (ESP.getMaxAllocHeap() < 45000) {
+      aiDisconnect(apWas);
+      showText(title, "Недостаточно памяти для HTTPS. Перезагрузите устройство.", true);
+      return;
+    }
+    drawStatus("Распознавание", "ждите текст", 1);
+
+    String response, body;
+    int code = -1;
+    const bool https = url.startsWith("https://");
+    for (int attempt = 0; attempt < 3 && code <= 0; attempt++) {  // 1-я попытка с проверкой сертификата, 2-я без неё (сертификат мог смениться)
+      if (attempt) { drawStatus("Повтор", "запроса", 1); delay(400); }
+      WiFiClientSecure client;
+      if (attempt == 0 && timeOk && defHost) client.setCACert(PROXY_CA); else client.setInsecure();
+      WiFiClient plain;
+      HTTPClient http;
+      http.setReuse(false);
+      http.setConnectTimeout(10000);
+      http.setTimeout(30000);
+      if (https ? http.begin(client, url) : http.begin(plain, url)) {
+        http.addHeader("Content-Type", voice::CONTENT_TYPE);
+        if (settings.apiKey[0]) http.addHeader("Authorization", String("Bearer ") + settings.apiKey);
+        voice::MemoryStream payload(capture.data(), capture.size());
+        code = http.sendRequest("POST", &payload, payload.size());
+        if (code > 0) { body = http.getString(); if (code == 200) response = body; }
+        http.end();
+      }
+    }
+    aiDisconnect(apWas);
+    if (code != 200) {
+      String message = code <= 0 ? "Нет защищённой связи с сервером." :
+                       code == 401 ? "Проверьте API-ключ." :
+                       code == 402 ? "Недостаточно средств на балансе." :
+                       code == 429 ? "Слишком много запросов. Повторите позже." : "Сервер не распознал запись.";
+      message += " (" + String(code) + ")";
+      if (code > 0 && body.length()) message += "\n" + body.substring(0, 160);
+      showText(title, message, true);
+      return;
+    }
+    String transcript;
+    if (response.length() && response[0] == '{') aijson::str(response.c_str(), "text", transcript); else transcript = response;
+    transcript.replace('\n', ' ');
+    transcript.trim();
+    if (transcript.isEmpty()) showText(title, "Речь не распознана. Попробуйте ещё раз.", true);
+    else kb.appendText(transcript.c_str());
+  }
+
   void aiAsk(const char *q) {
     const bool apWas = web.active();
     drawStatus("Подключение", "к Wi-Fi", 0);
@@ -4036,11 +6129,13 @@ class App : public WebHooks {
     String qe; jsonEsc(qe, q);
     if (aiMem) while (aiHistN && qe.length() + aiHistBytes() * 11 / 10 + 40000 > ESP.getMaxAllocHeap()) aiHistDropOldest();  // не больше, чем влезет в кучу
     String modelId = settings.model;
-    if (modelId.indexOf('/') < 0) modelId = String("openai/") + modelId;
+    if (!settings.endpoint[0] && modelId.indexOf('/') < 0) modelId = String("openai/") + modelId;
     String body;
     body.reserve(qe.length() + (aiMem ? aiHistBytes() * 11 / 10 + aiHistN * 60 : 0) + 700);
     body += "{\"model\":\""; body += modelId;
-    body += "\",\"max_tokens\":600,\"messages\":[{\"role\":\"system\",\"content\":\"Ты помощник на маленьком OLED-экране. Отвечай кратко и по делу на языке вопроса, простым текстом: без markdown, без звёздочек, без эмодзи.\"}";
+    body += "\",\"max_tokens\":800,\"messages\":[{\"role\":\"system\",\"content\":\"";
+    jsonEsc(body, AI_SYS);
+    body += "\"}";
     if (aiMem) for (int i = 0; i < aiHistN; i++) {
       body += ",{\"role\":\"user\",\"content\":\""; jsonEsc(body, aiHist[i].q.c_str()); body += "\"}";
       body += ",{\"role\":\"assistant\",\"content\":\""; jsonEsc(body, aiHist[i].a.c_str()); body += "\"}";
@@ -4058,9 +6153,11 @@ class App : public WebHooks {
     http.setTimeout(30000);
     String resp;
     int code = -1;
-    if (http.begin(cli, "https://api.proxyapi.ru/v1/chat/completions")) {
+    const char *url = settings.endpoint[0] ? settings.endpoint : "https://api.proxyapi.ru/v1/chat/completions";
+    WiFiClient plain;
+    if (strncmp(url, "https://", 8) ? http.begin(plain, url) : http.begin(cli, url)) {
       http.addHeader("Content-Type", "application/json");
-      http.addHeader("Authorization", String("Bearer ") + settings.apiKey);
+      if (settings.apiKey[0]) http.addHeader("Authorization", String("Bearer ") + settings.apiKey);
       code = http.POST(body);
       if (code > 0) resp = http.getString();
       http.end();
@@ -4070,7 +6167,7 @@ class App : public WebHooks {
     if (code == 200 && aijson::str(resp.c_str(), "content", ans, strstr(strstr(resp.c_str(), "\"choices\"") ? strstr(resp.c_str(), "\"choices\"") : resp.c_str(), "\"message\"")) && ans.length()) {
       if (aiMem) aiHistPush(q, ans);
       kb.clear();
-      showText("Ответ ИИ", ans, true);
+      showText("Ответ ИИ", ans, true, true);
       aiAnswer = true; aiSaved = false;
       return;
     }
@@ -4100,8 +6197,11 @@ class App : public WebHooks {
     else {
       reader.openText(e->path);
       oled.clear();
-      for (int i = 0; i < cfg::MAX_PAGES && reader.pagePos() < settings.lastPos; i++) { reader.draw(oled); if (!reader.next()) break; }  // страницы строятся по порядку
-      if (reader.pagePos() > settings.lastPos) reader.prev();
+      if (reader.isRich()) reader.setRichPos(settings.lastPos);  // файл с формулами: позиция - смещение в пикселях
+      else {
+        for (int i = 0; i < cfg::MAX_PAGES && reader.pagePos() < settings.lastPos; i++) { reader.draw(oled); if (!reader.next()) break; }  // страницы строятся по порядку
+        if (reader.pagePos() > settings.lastPos) reader.prev();
+      }
     }
     state = ST_VIEW;
   }
@@ -4164,7 +6264,7 @@ class App : public WebHooks {
 
   void changeBrightness(int delta) {
     settings.brightness = (uint8_t)constrain((int)settings.brightness + delta, 5, 255);
-    oled.setContrast(settings.brightness);
+    oled.setBrightness(settings.brightness);
     settings.touch(millis());
     draw();
   }
