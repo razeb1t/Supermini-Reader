@@ -2293,7 +2293,7 @@ try{var rs=await fetch('/upload_hv',{method:'POST',body:d});location.href=rs.url
     o.esc(settings.endpoint);
     o.raw("'><label class='hint'>Голос: эндпоинт распознавания (пусто - от эндпоинта ИИ или ProxyAPI):</label><input type='text' name='stt_endpoint' maxlength='127' placeholder='https://api.proxyapi.ru/v1/audio/transcriptions' value='");
     o.esc(settings.sttEndpoint);
-    o.raw("'><label class='hint'>Голос: модель (пусто - openai/whisper-large-v3):</label><input type='text' name='stt_model' maxlength='39' value='");
+    o.raw("'><label class='hint'>Голос: модель (пусто - openai/gpt-4o-mini-transcribe):</label><input type='text' name='stt_model' maxlength='39' value='");
     o.esc(settings.sttModel);
     o.raw("'><label class='hint'>Список моделей (по одной в строке, до 12):</label><textarea name='models' rows='5' maxlength='480' style='width:100%;box-sizing:border-box;font:inherit'>");
     for (int i = 0; i < settings.nModels; i++) { o.esc(settings.models[i]); o.raw("\n"); }
@@ -6123,7 +6123,7 @@ class App : public WebHooks {
     String url = settings.sttEndpoint[0] ? settings.sttEndpoint : settings.endpoint[0] ? settings.endpoint : "https://api.proxyapi.ru/v1/chat/completions";
     const int ci = url.indexOf("/chat/completions");
     if (ci >= 0) url = url.substring(0, ci) + "/audio/transcriptions";
-    const char *model = settings.sttModel[0] ? settings.sttModel : defHost ? "openai/whisper-large-v3" : "whisper-large-v3";
+    const char *model = settings.sttModel[0] ? settings.sttModel : defHost ? "openai/gpt-4o-mini-transcribe" : "openai/gpt-4o-mini-transcribe";
     while (!digitalRead(cfg::PIN_OK)) delay(10);
 
     voice::Capture capture;
