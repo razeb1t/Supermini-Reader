@@ -109,7 +109,7 @@ constexpr uint32_t SAVE_DELAY_MS = 800;
 constexpr const char *SETTINGS_PATH = "/_cfg.txt";
 constexpr const char *AI_PATH = "/_ai.txt";  // временный файл с ответом ИИ
 constexpr int AI_HIST_N = 15;                // пар вопрос/ответ в памяти чата
-constexpr size_t AI_HIST_BYTES = 750000;     // макс. объём истории, байт
+constexpr size_t AI_HIST_BYTES = 100000;     // макс. объём истории, байт
 constexpr int AI_Q_BYTES = 1000;             // макс. длина вопроса к ИИ в байтах (кириллица - 2 байта на символ, т.е. ~500 символов)
 }  
 
@@ -120,6 +120,60 @@ template <class T> static T *bigAlloc(size_t n) {
   T *p = (T *)heap_caps_calloc(n, sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   return p ? p : (T *)calloc(n, sizeof(T));
 }
+
+// строка в PSRAM (без PSRAM - в обычной памяти): для истории чата ИИ
+class PsStr {
+ public:
+  PsStr() = default;
+  PsStr(PsStr &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+  PsStr &operator=(PsStr &&o) noexcept { if (this != &o) { release(); p = o.p; n = o.n; o.p = nullptr; o.n = 0; } return *this; }
+  PsStr(const PsStr &) = delete;
+  PsStr &operator=(const PsStr &) = delete;
+  ~PsStr() { release(); }
+  PsStr &operator=(const char *s) { set(s, strlen(s)); return *this; }
+  PsStr &operator=(const String &s) { set(s.c_str(), s.length()); return *this; }
+  size_t length() const { return n; }
+  const char *c_str() const { return p ? p : ""; }
+
+ private:
+  char *p = nullptr;
+  size_t n = 0;
+  void release() { if (p) free(p); p = nullptr; n = 0; }
+  void set(const char *s, size_t l) {
+    release();
+    p = (char *)heap_caps_malloc(l + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) p = (char *)malloc(l + 1);
+    if (!p) return;
+    memcpy(p, s, l); p[l] = 0; n = l;
+  }
+};
+
+// растущий буфер в PSRAM (без PSRAM - в обычной памяти): для тела запроса к ИИ
+class PsBuf {
+ public:
+  ~PsBuf() { if (p) free(p); }
+  void reserve(size_t c) { if (c > cap) grow(c); }
+  PsBuf &operator+=(const char *s) { append(s, strlen(s)); return *this; }
+  PsBuf &operator+=(char c) { append(&c, 1); return *this; }
+  PsBuf &operator+=(const String &s) { append(s.c_str(), s.length()); return *this; }
+  size_t length() const { return n; }
+  const uint8_t *data() const { return (const uint8_t *)p; }
+
+ private:
+  char *p = nullptr;
+  size_t n = 0, cap = 0;
+  void grow(size_t need) {
+    const size_t nc = max(need, max(cap * 2, (size_t)1024));
+    char *q = (char *)heap_caps_realloc(p, nc, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!q && !p) q = (char *)malloc(nc);
+    if (q) { p = q; cap = nc; }
+  }
+  void append(const char *s, size_t l) {
+    if (n + l + 1 > cap) grow(n + l + 1);
+    if (n + l + 1 > cap) return;
+    memcpy(p + n, s, l); n += l; p[n] = 0;
+  }
+};
 
 // Режимы заливки прямоугольника
 enum : uint8_t { OLED_CLEAR = 0, OLED_FILL = 1, OLED_STROKE = 2 };
@@ -5001,7 +5055,7 @@ class App : public WebHooks {
   int nNets = 0, scanSel = 0, scanOff = 0, wchSel = 0;
   bool kbBackSrc = false;  // ввод своей модели начат из выбора источника
   const char *uiMsg = nullptr;  // короткое сообщение в нижней строке экранов Wi-Fi и модели
-  struct Turn { String q, a; };
+  struct Turn { PsStr q, a; };  // история чата - в PSRAM
   Turn aiHist[cfg::AI_HIST_N];
   int aiHistN = 0;
   bool aiView = false;  // после ответа ИИ вернуться к клавиатуре
@@ -5959,7 +6013,7 @@ class App : public WebHooks {
     else { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
   }
 
-  static void jsonEsc(String &o, const char *s) {
+  template <class S> static void jsonEsc(S &o, const char *s) {
     for (; *s; s++) {
       const uint8_t c = (uint8_t)*s;
       if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
@@ -6103,7 +6157,7 @@ class App : public WebHooks {
     const bool apWas = web.active();
     bool timeOk = false;
     if (!connectProxy(apWas, title, timeOk)) return;
-    while (aiHistN && ESP.getMaxAllocHeap() < 70000) aiHistDropOldest();
+    if (!psramFound()) while (aiHistN && ESP.getMaxAllocHeap() < 70000) aiHistDropOldest();  // с PSRAM история внутреннюю память не занимает
     if (ESP.getMaxAllocHeap() < 28000) {  // порог мягкий: TLS без проверки сертификата проходит и на ~35 КБ
       aiDisconnect(apWas);
       showText(title, String("Мало памяти для HTTPS (") + (ESP.getMaxAllocHeap() / 1024) + " КБ). Перезагрузите устройство.", true);
@@ -6169,13 +6223,13 @@ class App : public WebHooks {
     }
     drawStatus("Запрос к ИИ", "ждите ответ", 1);
     String qe; jsonEsc(qe, q);
-    if (aiMem) while (aiHistN && qe.length() + aiHistBytes() * 11 / 10 + 40000 > ESP.getMaxAllocHeap()) aiHistDropOldest();  // не больше, чем влезет в кучу
+    if (aiMem) while (aiHistN && (psramFound() ? aiHistBytes() * 12 / 10 + 100000 > ESP.getFreePsram() : qe.length() + aiHistBytes() * 11 / 10 + 40000 > ESP.getMaxAllocHeap())) aiHistDropOldest();  // не больше, чем влезет в PSRAM (или в кучу без неё)
     String modelId = settings.model;
     if (!settings.endpoint[0] && modelId.indexOf('/') < 0) modelId = String("openai/") + modelId;
-    String body;
+    PsBuf body;  // тело запроса - в PSRAM
     body.reserve(qe.length() + (aiMem ? aiHistBytes() * 11 / 10 + aiHistN * 60 : 0) + 700);
     body += "{\"model\":\""; body += modelId;
-    body += "\",\"max_tokens\":800,\"messages\":[{\"role\":\"system\",\"content\":\"";
+    body += "\",\"max_tokens\":2500,\"messages\":[{\"role\":\"system\",\"content\":\"";
     jsonEsc(body, AI_SYS);
     body += "\"}";
     if (aiMem) for (int i = 0; i < aiHistN; i++) {
@@ -6200,13 +6254,14 @@ class App : public WebHooks {
     if (strncmp(url, "https://", 8) ? http.begin(plain, url) : http.begin(cli, url)) {
       http.addHeader("Content-Type", "application/json");
       if (settings.apiKey[0]) http.addHeader("Authorization", String("Bearer ") + settings.apiKey);
-      code = http.POST(body);
+      code = http.POST(const_cast<uint8_t *>(body.data()), body.length());
       if (code > 0) resp = http.getString();
       http.end();
     }
     aiDisconnect(apWas);
     String ans;
     if (code == 200 && aijson::str(resp.c_str(), "content", ans, strstr(strstr(resp.c_str(), "\"choices\"") ? strstr(resp.c_str(), "\"choices\"") : resp.c_str(), "\"message\"")) && ans.length()) {
+      if (strstr(resp.c_str(), "\"finish_reason\":\"length\"")) ans += "\n[ответ обрезан лимитом]";
       if (aiMem) aiHistPush(q, ans);
       kb.clear();
       showText("Ответ ИИ", ans, true, true);
@@ -6219,7 +6274,7 @@ class App : public WebHooks {
     else if (code == 401) m = "Неверный API-ключ (401).";
     else if (code == 402) m = "Недостаточно средств на балансе ProxyAPI (402).";
     else if (code == 429) m = "Слишком много запросов (429), подождите немного.";
-    else if (code == 200) m = "Пустой ответ от ИИ.";
+    else if (code == 200) m = strstr(resp.c_str(), "\"finish_reason\":\"length\"") ? "Пустой ответ: модель потратила весь лимит на рассуждения. Выберите модель без рассуждений." : "Пустой ответ от ИИ.";
     else m = "Ошибка сервера, код " + String(code) + ".";
     if (e.length()) { m += "\n"; m += e; }
     // ProxyAPI возвращает подробности ошибки в JSON; покажем тело ответа,
